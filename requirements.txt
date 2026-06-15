@@ -1,0 +1,38 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# slikworks-verificationreview-backend
+#
+# Version ranges aligned with slikworks-HARA-backend so the two services stay
+# compatible across the shared MongoDB and Supabase auth layer.
+#
+# Intentionally slim: this service does not do Excel I/O, OCR, image
+# processing, or semantic matching, so those deps are not declared here.
+# When LLM features ship, add whatever the LLM path actually needs.
+# ─────────────────────────────────────────────────────────────────────────────
+
+# FastAPI and server
+fastapi>=0.104.1,<0.115.0
+uvicorn[standard]>=0.24.0,<0.32.0
+
+# MongoDB
+motor>=3.4.0,<4.0.0
+pymongo>=4.7.0,<5.0.0
+
+# Pydantic
+pydantic>=2.11.7,<3.0.0
+pydantic-settings>=2.1.0,<3.0.0
+
+# Env vars
+python-dotenv>=1.0.0
+
+# HTTP client (Supabase SDK uses this; also handy for future backend-to-backend calls)
+httpx[http2]>=0.26.0,<0.29.0
+
+# Supabase auth
+supabase>=2.27.2
+supabase-auth>=2.27.2
+storage3>=2.27.2
+
+# LLM (deferred wiring — import is cheap until first call)
+anthropic
+
+openai>=1.40.0 
