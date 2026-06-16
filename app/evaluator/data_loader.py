@@ -31,6 +31,8 @@ from typing import Any, Dict, List, Optional
 from bson import ObjectId
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
+from app.evaluator.content_hash import compute_whole_document_content_hash
+
 
 # ── Collection names (confirmed from existing HARA backend code) ──────────────
 
@@ -380,6 +382,11 @@ class HaraDataLoader:
         context to evaluate completeness, ASIL consistency, and HAZOP
         derivation in one pass. Qwen3's 256k context easily accommodates
         a typical 16-question HARA.
+
+        Staleness: the returned row carries `content_hash`, a SHA-256 over
+        the LLM-visible payload (timestamp + audit fields stripped). The
+        evaluator persists this on the result row; staleness.py recomputes
+        it on every GET and compares. See app/evaluator/content_hash.py.
         """
         hara = await self.get_hara()
         hazards = await self.get_hazards()
@@ -466,7 +473,7 @@ class HaraDataLoader:
             grp["derived_count"] += 1
         sg_list = sorted(sg_groups.values(), key=lambda x: x["safety_goal_id"])
 
-        return {
+        row = {
             "row_key_id": None,  # whole_document key has no id component
             "hara_name":  hara.get("name") or "",
             "study_type": hara.get("study_type") or "iso26262",
@@ -503,6 +510,14 @@ class HaraDataLoader:
             "snapshot": {},
             "hara_updated_at": hara.get("updated_at"),
         }
+
+        # Compute the content hash AFTER the row is fully assembled. The
+        # hash function strips timestamp + audit keys (created_at,
+        # updated_at, created_by, updated_by, project_id, hara_updated_at)
+        # so routine HARA writes that don't change LLM-visible content
+        # don't flip the hash. See app/evaluator/content_hash.py.
+        row["content_hash"] = compute_whole_document_content_hash(row)
+        return row
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────

@@ -40,6 +40,7 @@ from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from app.evaluator import row_key as rowkey
 from app.evaluator.data_loader import HaraDataLoader, HaraNotFoundError
+from app.evaluator.deterministic_checks import try_deterministic_verdict
 from app.evaluator.prompts import BUILDERS, SYSTEM_PROMPT
 from app.evaluator.verdict_schema import VERDICT_SCHEMA
 from app.llm import LLMClient, LLMError, LLMMessage, get_llm_client
@@ -388,6 +389,43 @@ class EvaluatorService:
         """
         async with sem:
             row_key_str = self._build_row_key(scope, row)
+
+            # ── Deterministic fast path ─────────────────────────────────────
+            # Some questions (C-3.1 presence check, C-4.1 ISO 26262-3 Table 4
+            # ASIL consistency) are pure table lookups. Compute the verdict in
+            # Python and skip the LLM entirely. Saves output tokens (Stage 4's
+            # binding constraint), eliminates LLM hallucination on a fixed
+            # table, and is auditable — the rationale cites the exact rule.
+            deterministic = try_deterministic_verdict(question_id, scope, row)
+            if deterministic is not None:
+                verdict, rationale, refs = deterministic
+                try:
+                    await self.result_service.upsert_result(
+                        review_id=review_id,
+                        criterion_id=criterion_id,
+                        question_id=question_id,
+                        row_key=row_key_str,
+                        verdict=verdict,
+                        rationale=rationale,
+                        references=refs,
+                        snapshot=row.get("snapshot", {}) or {},
+                        document_updated_at=None,
+                        content_hash=None,
+                        evaluated_by="deterministic:iso26262-table-4",
+                        tokens_in=0,
+                        tokens_out=0,
+                        latency_ms=0,
+                    )
+                    return True
+                except Exception:
+                    log.exception(
+                        "Row %s for deterministic question %s: persist failed",
+                        row_key_str, question_id,
+                    )
+                    if job_id:
+                        await self.job_service.increment_progress(job_id, failed=1)
+                    return False
+
             try:
                 user_prompt = builder(
                     question_id=question_id,
@@ -429,6 +467,11 @@ class EvaluatorService:
                     if r.get("entityType") or r.get("entity_type")
                 ]
 
+                # Whole_document rows carry content_hash on the row dict
+                # (set by load_whole_document_row). For other scopes the
+                # hash is None — staleness uses snapshot-field comparison.
+                content_hash = row.get("content_hash") if scope == "whole_document" else None
+
                 await self.result_service.upsert_result(
                     review_id=review_id,
                     criterion_id=criterion_id,
@@ -439,6 +482,7 @@ class EvaluatorService:
                     references=refs,
                     snapshot=row.get("snapshot", {}) or {},
                     document_updated_at=document_updated_at if scope == "whole_document" else None,
+                    content_hash=content_hash,
                     evaluated_by=evaluated_by_label,
                     tokens_in=response.tokens_in,
                     tokens_out=response.tokens_out,

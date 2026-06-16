@@ -17,13 +17,15 @@ document on disk only stores the snapshot — staleness/orphan status are
 recomputed on every GET so they reflect the live HARA state.
 
 Comparison rules (recap of design decision):
-- String fields: stripped of leading/trailing whitespace before compare.
-- None and "" treated as equal (both = "missing").
-- Other types compared by equality.
-
-For whole_document rows: there's no per-field snapshot. We compare the
-row result's `document_updated_at` against the HARA's current
-`updated_at`. Any difference = stale.
+- Per-entity rows: field-by-field over the LLM-visible snapshot.
+  String fields stripped of leading/trailing whitespace before compare;
+  None and "" treated as equal (both = "missing").
+- whole_document rows: content-hash comparison (SHA-256 over the
+  LLM-visible payload with timestamp + audit fields stripped). The old
+  timestamp-based comparison produced false positives because the
+  HARA's updated_at gets bumped by routine writes (autosave, banner
+  dismissal, status change) that don't change content the LLM saw.
+  See app/evaluator/content_hash.py.
 
 This is a pure-ish module — it does I/O only via HaraDataLoader, which
 is already cached per request. The caller (GET results endpoint) builds
@@ -37,6 +39,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.evaluator import row_key as rowkey
+from app.evaluator.content_hash import compute_whole_document_content_hash
 from app.evaluator.data_loader import HaraDataLoader
 from app.models.verification_result import StaleFieldDiff
 
@@ -73,34 +76,62 @@ async def compute_staleness(
 
     entity_type = parsed[0]
 
-    # ── Resolve current entity for orphan check ──────────────────────────────
+    # ── whole_document — content-hash comparison ────────────────────────────
+    #
+    # Handled BEFORE _resolve_current_entity because we need the freshly-built
+    # whole_document row (which carries content_hash), not a stripped-down
+    # snapshot shape. Easier to inline the comparison here.
+
+    if entity_type == "whole_document":
+        stored_hash = row_doc.get("content_hash")
+        if not stored_hash:
+            # Legacy row written before the content-hash fix. We intentionally
+            # treat these as not-stale rather than always-stale: surfacing a
+            # diff we can't actually verify would be a false positive. Next
+            # re-evaluation populates content_hash and staleness becomes
+            # accurate again. See chat decision Q2.
+            log.debug(
+                "whole_document row %s has no content_hash (legacy); treating as not stale",
+                row_doc.get("_id"),
+            )
+            return False, [], False
+
+        try:
+            current_row     = await loader.load_whole_document_row()
+            current_hash    = current_row.get("content_hash")
+        except Exception:
+            log.exception("Failed to compute current whole_document hash")
+            return False, [], False
+
+        if not current_hash:
+            # Shouldn't happen (load_whole_document_row always sets it), but
+            # defensively don't flag stale on missing current data.
+            return False, [], False
+
+        if stored_hash == current_hash:
+            return False, [], False
+
+        # Content has changed. Single-entry diff so the UI hover-card has
+        # something to render. We deliberately don't list field-level
+        # changes here — per-scope rows cover that granularity, and the
+        # whole_document signal is intentionally binary.
+        return True, [StaleFieldDiff(
+            field="content",
+            snapshot_value=stored_hash[:12],
+            current_value=current_hash[:12],
+        )], False
+
+    # ── Resolve current entity for per-entity rows ──────────────────────────
 
     current_entity = await _resolve_current_entity(loader, parsed)
     if current_entity is _ORPHANED:
         return False, [], True
 
-    # ── whole_document — timestamp comparison ────────────────────────────────
-
-    if entity_type == "whole_document":
-        snapshot_ts = row_doc.get("document_updated_at")
-        current_ts  = current_entity.get("hara_updated_at") if current_entity else None
-        if snapshot_ts is None or current_ts is None:
-            return False, [], False
-        if not _timestamps_equal(snapshot_ts, current_ts):
-            return True, [StaleFieldDiff(
-                field="document_updated_at",
-                snapshot_value=_coerce(snapshot_ts),
-                current_value=_coerce(current_ts),
-            )], False
-        return False, [], False
-
-    # ── Other scopes — field-by-field snapshot comparison ───────────────────
+    # ── Field-by-field snapshot comparison ──────────────────────────────────
 
     snapshot = row_doc.get("snapshot") or {}
     if not snapshot:
         # No fields to compare; the row's not stale even if the entity changed.
-        # This happens with scopes that intentionally store empty snapshots
-        # (currently none — but defensive).
         return False, [], False
 
     diffs: List[StaleFieldDiff] = []
@@ -129,7 +160,9 @@ async def _resolve_current_entity(
     Look up the live entity that this row_key refers to. Returns:
         - a dict shaped like the snapshot (same keys) for comparison
         - the _ORPHANED sentinel if the entity no longer exists
-        - None for whole_document (caller handles separately)
+
+    Note: whole_document is handled directly in compute_staleness and
+    never reaches this function.
     """
     entity_type = parsed[0]
 
@@ -170,12 +203,6 @@ async def _resolve_current_entity(
         if not match:
             return _ORPHANED
         return _safety_goal_snapshot_shape(match)
-
-    if entity_type == "whole_document":
-        # Resolved separately by compute_staleness — return the HARA doc
-        # so the caller has access to updated_at.
-        hara = await loader.get_hara()
-        return {"hara_updated_at": hara.get("updated_at")}
 
     # Unknown entity type
     return _ORPHANED
@@ -258,68 +285,6 @@ def _normalize(v: Any) -> Any:
         stripped = v.strip()
         return None if stripped == "" else stripped
     return v
-
-
-# ── Timestamp comparison (defensive) ─────────────────────────────────────────
-
-def _timestamps_equal(a: Any, b: Any) -> bool:
-    """
-    Compare two timestamps, tolerant of type mismatch.
-
-    The HARA's `updated_at` and the snapshot's `document_updated_at` SHOULD
-    be the same type (both datetimes), but in practice we've seen the
-    HARA's updated_at stored as an ISO 8601 string (e.g.
-    '2026-06-15T20:14:35.291258') by some HARA backend code paths, while
-    the snapshot may be a BSON datetime. Mixing those naively would flag
-    every fresh whole_document evaluation as stale even though they
-    represent the same instant.
-
-    This function normalises both sides to a comparable representation
-    before equality testing:
-        - datetime objects → naive UTC datetime (drop tz info if any)
-        - ISO strings      → parsed datetime, then naive UTC
-        - other types      → string-compared as a fallback
-
-    Returns True iff the two timestamps are equal once normalised.
-    """
-    a_norm = _to_comparable_datetime(a)
-    b_norm = _to_comparable_datetime(b)
-    return a_norm == b_norm
-
-
-def _to_comparable_datetime(v: Any) -> Any:
-    """
-    Normalise a timestamp value into a naive UTC datetime, or return the
-    original value if we can't parse it. Two values are equal iff this
-    function maps them to the same result.
-    """
-    if v is None:
-        return None
-
-    if isinstance(v, datetime):
-        # Strip tz if present; HARA writes naive timestamps
-        if v.tzinfo is not None:
-            return v.astimezone(timezone.utc).replace(tzinfo=None)
-        return v
-
-    if isinstance(v, str):
-        # Strip trailing Z for fromisoformat compatibility (Python 3.10
-        # doesn't accept the literal Z suffix). 3.11+ does, but better safe.
-        s = v.strip()
-        if s.endswith("Z"):
-            s = s[:-1] + "+00:00"
-        try:
-            parsed = datetime.fromisoformat(s)
-            if parsed.tzinfo is not None:
-                return parsed.astimezone(timezone.utc).replace(tzinfo=None)
-            return parsed
-        except (ValueError, TypeError):
-            # Couldn't parse — fall back to raw string compare. Defensive.
-            return v
-
-    # Last-resort fallback — string representation. Two opaque types
-    # compare equal iff their str() forms are equal.
-    return str(v)
 
 
 def _coerce(v: Any) -> Any:

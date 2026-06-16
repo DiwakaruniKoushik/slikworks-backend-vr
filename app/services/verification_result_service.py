@@ -123,6 +123,7 @@ class VerificationResultService:
         tokens_in:           int,
         tokens_out:          int,
         latency_ms:          int,
+        content_hash:        Optional[str] = None,
     ) -> dict:
         """
         Upsert one row result. Re-evaluating the same row clears any
@@ -131,6 +132,14 @@ class VerificationResultService:
 
         References are coerced + filtered at write time so bad LLM output
         never lands on disk. Anything that can't be coerced is dropped.
+
+        Args:
+            content_hash:  Only populated for whole_document rows. SHA-256
+                           hex digest of the LLM-visible payload (timestamp +
+                           audit fields stripped). Used by staleness.py for
+                           whole_document staleness detection. None for all
+                           other scopes — they use field-by-field snapshot
+                           comparison instead.
 
         Returns the persisted document (raw dict, no Pydantic conversion).
         """
@@ -165,6 +174,9 @@ class VerificationResultService:
             "references":          clean_refs,
             "snapshot":            snapshot,
             "document_updated_at": document_updated_at,
+            # content_hash is only set for whole_document rows. Stored as-is
+            # on the result document; staleness.py reads it back on GET.
+            "content_hash":        content_hash,
             "evaluated_at":        now,
             "evaluated_by":        evaluated_by,
             "tokens_in":           tokens_in,
@@ -360,6 +372,13 @@ class VerificationResultService:
         """
         d = dict(doc)
         d["id"] = str(d.pop("_id"))
+
+        # content_hash is an internal storage field used by staleness
+        # detection — strip it before constructing the API response so
+        # it doesn't leak into the wire format. (The response model
+        # doesn't define it, so Pydantic would ignore it anyway, but
+        # popping it is explicit.)
+        d.pop("content_hash", None)
 
         override = d.get("reviewer_override")
         effective = override["verdict"] if override else d.get("verdict")

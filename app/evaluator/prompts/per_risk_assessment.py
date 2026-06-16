@@ -6,13 +6,17 @@ Prompt builder for `per_risk_assessment` scope.
 One LLM call per (hazard × scenario) risk assessment row. Covers:
     C-2.3 — hazardous events determined for relevant combinations (ISO §7.4.2.2.3)
     C-2.4 — consequences identified                                (ISO §7.4.2.2.4)
-    C-3.1 — hazardous events classified                            (ISO §7.4.3.1)
     C-3.2 — severity estimated                                     (ISO §7.4.3.2)
     C-3.5 — controllability estimated                              (ISO §7.4.3.7)
-    C-4.1 — ASIL determined from S, E, C                           (ISO §7.4.4.1)
     C-4.3 — safety goal determined for each hazardous event        (ISO §7.4.4.3)
 
 Per-question guidance keys use the SLIKWORKS internal IDs (C-N.N).
+
+DETERMINISTIC EXCLUSIONS:
+    C-3.1 (S/E/C presence)        — handled in deterministic_checks.py
+    C-4.1 (ASIL × Table 4 lookup) — handled in deterministic_checks.py
+These never reach the LLM. They're persisted with evaluated_by=
+"deterministic:iso26262-table-4". See app/evaluator/deterministic_checks.py.
 """
 
 from __future__ import annotations
@@ -51,15 +55,6 @@ A description that names the event but stops short of consequence →
 fail. A description that includes likely outcomes → pass.
 """,
 
-    "C-3.1": """\
-EVALUATION FOCUS for C-3.1:
-All three classification parameters must be present:
-  - Severity (S0/S1/S2/S3)
-  - Probability of exposure (E0/E1/E2/E3/E4)
-  - Controllability (C0/C1/C2/C3)
-Any missing parameter → fail. All present → pass.
-""",
-
     "C-3.2": """\
 EVALUATION FOCUS for C-3.2:
 Judge severity specifically:
@@ -72,16 +67,6 @@ EVALUATION FOCUS for C-3.5:
 Judge controllability specifically:
   - Is a value assigned (C0/C1/C2/C3)?
   - Does the rationale justify the chosen class against ISO 26262-3 Table 3?
-""",
-
-    "C-4.1": """\
-EVALUATION FOCUS for C-4.1:
-Judge whether the ASIL is consistent with S, E, and C per ISO 26262-3
-Table 4. Cross-check the ASIL against the S/E/C combination:
-  - All three values must be present
-  - The ASIL must match the table 4 lookup
-
-Mismatch or any missing input → fail. Consistent → pass.
 """,
 
     "C-4.3": """\
