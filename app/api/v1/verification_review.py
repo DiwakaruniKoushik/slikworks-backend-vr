@@ -12,26 +12,18 @@ Two gating layers:
 Editors get read-only access to verification reviews so they can see what
 reviewers flagged and act on it in the underlying HARA.
 
-Route summary:
+Realtime notifications
+----------------------
+Every write route fires a webhook to the collaboration backend after the
+mutation succeeds. The collaboration backend broadcasts a
+`verification_review:updated` event over WebSocket to every client in the
+project's room, so other open browser sessions see the change without
+refreshing. Webhook failures are non-fatal (the mutation already
+succeeded; the helper swallows errors and logs them).
 
-    GET    /templates                                         [member]
-    GET    /by-analysis                                       [member]
-    POST   /                                                  [r/a]
-    GET    /{review_id}                                       [member]
-    PATCH  /{review_id}                                       [r/a]
-    DELETE /{review_id}                                       [r/a]
-    POST   /{review_id}/criteria/{cid}/questions              [r/a]
-    PATCH  /{review_id}/criteria/{cid}/questions/{qid}        [r/a]
-    DELETE /{review_id}/criteria/{cid}/questions/{qid}        [r/a]
-    POST   /{review_id}/start                                 [r/a]    transition + bulk eval
-    POST   /{review_id}/complete                              [r/a]    mark as completed
-    POST   /{review_id}/uncomplete                            [r/a]    revert to in_progress
-    GET    /{review_id}/job-status                            [member]
-    GET    /{review_id}/questions/{qid}/results               [member]
-    POST   /{review_id}/questions/{qid}/regenerate            [r/a]
-    POST   /{review_id}/questions/{qid}/rows/{rk}/regenerate  [r/a]
-    POST   /{review_id}/questions/{qid}/rows/{rk}/override    [r/a]
-    DELETE /{review_id}/questions/{qid}/rows/{rk}/override    [r/a]
+For background jobs (start, regenerate_question), the routes only fire the
+"started" webhook; the worker is responsible for firing the
+"job_progress" webhook when the job completes/fails.
 """
 
 from typing import List, Optional
@@ -67,6 +59,7 @@ from app.models.verification_review import (
 from app.services.verification_job_service import VerificationJobService
 from app.services.verification_result_service import VerificationResultService
 from app.services.verification_review_service import VerificationReviewService
+from app.utils.webhook_helper import trigger_verification_review_update_webhook
 
 
 router = APIRouter()
@@ -124,13 +117,26 @@ async def create_review(
     db:      AsyncIOMotorDatabase = Depends(get_db),
 ):
     service = VerificationReviewService(db)
-    return await service.create(
+    review = await service.create(
         project_id=ctx["project_id"],
         analysis_type=payload.analysis_type,
         analysis_id=payload.analysis_id,
         standard=payload.standard,
         created_by=ctx["email"],
     )
+    # Notify other clients that a new review exists for this project.
+    # Use "general" — there's no specific update_type for "created" and it
+    # doesn't need its own; the frontend's reviews-list page can refetch.
+    review_id = getattr(review, "id", None) or getattr(review, "_id", None)
+    if review_id:
+        await trigger_verification_review_update_webhook(
+            project_id=ctx["project_id"],
+            review_id=str(review_id),
+            user_email=ctx["email"],
+            update_type="general",
+            metadata={"changeType": "created"},
+        )
+    return review
 
 
 # ── Fetch by id ──────────────────────────────────────────────────────────────
@@ -163,11 +169,18 @@ async def update_review(
     db:        AsyncIOMotorDatabase = Depends(get_db),
 ):
     service = VerificationReviewService(db)
-    return await service.update_name(
+    updated = await service.update_name(
         review_id=review_id,
         new_name=payload.name,
         updated_by=ctx["email"],
     )
+    await trigger_verification_review_update_webhook(
+        project_id=ctx["project_id"],
+        review_id=review_id,
+        user_email=ctx["email"],
+        update_type="rename",
+    )
+    return updated
 
 
 # ── Delete ───────────────────────────────────────────────────────────────────
@@ -184,6 +197,15 @@ async def delete_review(
     # Cascade: delete all row results for this review too
     await VerificationResultService(db).delete_for_review(review_id)
     await VerificationReviewService(db).delete(review_id)
+    # Tell other clients the review is gone. They'll refetch and find a 404
+    # on the detail page, which their UI should handle.
+    await trigger_verification_review_update_webhook(
+        project_id=ctx["project_id"],
+        review_id=review_id,
+        user_email=ctx["email"],
+        update_type="general",
+        metadata={"changeType": "deleted"},
+    )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -202,13 +224,21 @@ async def add_custom_question(
     db:           AsyncIOMotorDatabase = Depends(get_db),
 ):
     service = VerificationReviewService(db)
-    return await service.add_custom_question(
+    updated = await service.add_custom_question(
         review_id=review_id,
         criterion_id=criterion_id,
         text=payload.text,
         scope=payload.scope,
         added_by=ctx["email"],
     )
+    await trigger_verification_review_update_webhook(
+        project_id=ctx["project_id"],
+        review_id=review_id,
+        user_email=ctx["email"],
+        update_type="question_added",
+        metadata={"criterionId": criterion_id},
+    )
+    return updated
 
 
 @router.patch(
@@ -225,7 +255,7 @@ async def update_custom_question(
     db:           AsyncIOMotorDatabase = Depends(get_db),
 ):
     service = VerificationReviewService(db)
-    return await service.update_custom_question(
+    updated = await service.update_custom_question(
         review_id=review_id,
         criterion_id=criterion_id,
         question_id=question_id,
@@ -233,6 +263,14 @@ async def update_custom_question(
         scope=payload.scope,
         updated_by=ctx["email"],
     )
+    await trigger_verification_review_update_webhook(
+        project_id=ctx["project_id"],
+        review_id=review_id,
+        user_email=ctx["email"],
+        update_type="question_updated",
+        metadata={"criterionId": criterion_id, "questionId": question_id},
+    )
+    return updated
 
 
 @router.delete(
@@ -248,12 +286,20 @@ async def delete_custom_question(
     db:           AsyncIOMotorDatabase = Depends(get_db),
 ):
     service = VerificationReviewService(db)
-    return await service.delete_custom_question(
+    updated = await service.delete_custom_question(
         review_id=review_id,
         criterion_id=criterion_id,
         question_id=question_id,
         updated_by=ctx["email"],
     )
+    await trigger_verification_review_update_webhook(
+        project_id=ctx["project_id"],
+        review_id=review_id,
+        user_email=ctx["email"],
+        update_type="question_deleted",
+        metadata={"criterionId": criterion_id, "questionId": question_id},
+    )
+    return updated
 
 
 # ── Start verification (transition + kick off bulk eval) ─────────────────────
@@ -277,6 +323,12 @@ async def start_review(
 
     The actual work runs in a background task. The frontend should poll
     `GET /reviews/{id}/job-status` (every 2s) to track progress.
+
+    Two webhooks fire:
+      1. From this route, immediately: update_type="started" so other
+         clients see the "Verification running" badge.
+      2. From the background worker when the job finishes:
+         update_type="job_progress" with the final status.
     """
     review_service = VerificationReviewService(db)
     review = await review_service.start(review_id=review_id, started_by=ctx["email"])
@@ -307,7 +359,20 @@ async def start_review(
         {"$set": {"latest_job_id": job_id}},
     )
 
-    # Schedule the actual work to run after the response is sent
+    # Notify other clients that verification has started. They'll show the
+    # "Verification running" badge and refetch job status.
+    await trigger_verification_review_update_webhook(
+        project_id=ctx["project_id"],
+        review_id=review_id,
+        user_email=ctx["email"],
+        update_type="started",
+        metadata={"jobId": job_id, "jobKind": "bulk_evaluate"},
+    )
+
+    # Schedule the actual work to run after the response is sent.
+    # NOTE: the background worker is responsible for firing the
+    # "job_progress" webhook when the job completes/fails. It already has
+    # review_id + job_id and can fetch project_id from the review doc.
     background_tasks.add_task(
         run_bulk_eval_job,
         review_id=review_id,
@@ -339,7 +404,14 @@ async def complete_review(
     status back to in_progress.
     """
     service = VerificationReviewService(db)
-    return await service.complete(review_id=review_id, completed_by=ctx["email"])
+    updated = await service.complete(review_id=review_id, completed_by=ctx["email"])
+    await trigger_verification_review_update_webhook(
+        project_id=ctx["project_id"],
+        review_id=review_id,
+        user_email=ctx["email"],
+        update_type="completed",
+    )
+    return updated
 
 
 @router.post(
@@ -358,7 +430,14 @@ async def uncomplete_review(
     HARA was updated.
     """
     service = VerificationReviewService(db)
-    return await service.uncomplete(review_id=review_id, reopened_by=ctx["email"])
+    updated = await service.uncomplete(review_id=review_id, reopened_by=ctx["email"])
+    await trigger_verification_review_update_webhook(
+        project_id=ctx["project_id"],
+        review_id=review_id,
+        user_email=ctx["email"],
+        update_type="uncompleted",
+    )
+    return updated
 
 
 # ── Job status (polling) ─────────────────────────────────────────────────────
@@ -489,6 +568,21 @@ async def regenerate_question(
         {"$set": {"latest_job_id": job_id}},
     )
 
+    # Notify other clients that a question regenerate has started.
+    await trigger_verification_review_update_webhook(
+        project_id=ctx["project_id"],
+        review_id=review_id,
+        user_email=ctx["email"],
+        update_type="started",
+        metadata={
+            "jobId":      job_id,
+            "jobKind":    "regenerate_question",
+            "questionId": question_id,
+        },
+    )
+
+    # NOTE: the background worker fires the completion webhook
+    # (update_type="question_regenerated") when the job finishes.
     background_tasks.add_task(
         run_regenerate_question_job,
         review_id=review_id,
@@ -531,7 +625,16 @@ async def regenerate_row(
         evaluated_by=ctx["email"],
     )
     result_service = VerificationResultService(db)
-    return result_service.to_response(persisted)
+    response = result_service.to_response(persisted)
+    # Notify other clients that this row has fresh verdict + rationale.
+    await trigger_verification_review_update_webhook(
+        project_id=ctx["project_id"],
+        review_id=review_id,
+        user_email=ctx["email"],
+        update_type="row_regenerated",
+        metadata={"questionId": question_id, "rowKey": row_key},
+    )
+    return response
 
 
 # ── Reviewer override ────────────────────────────────────────────────────────
@@ -559,7 +662,15 @@ async def apply_override(
         rationale=payload.rationale,
         reviewer=ctx["email"],
     )
-    return result_service.to_response(persisted)
+    response = result_service.to_response(persisted)
+    await trigger_verification_review_update_webhook(
+        project_id=ctx["project_id"],
+        review_id=review_id,
+        user_email=ctx["email"],
+        update_type="override_applied",
+        metadata={"questionId": question_id, "rowKey": row_key, "verdict": payload.verdict},
+    )
+    return response
 
 
 @router.delete(
@@ -581,4 +692,12 @@ async def clear_override(
         question_id=question_id,
         row_key=row_key,
     )
-    return result_service.to_response(persisted)
+    response = result_service.to_response(persisted)
+    await trigger_verification_review_update_webhook(
+        project_id=ctx["project_id"],
+        review_id=review_id,
+        user_email=ctx["email"],
+        update_type="override_cleared",
+        metadata={"questionId": question_id, "rowKey": row_key},
+    )
+    return response

@@ -61,12 +61,17 @@ class Settings(BaseSettings):
         MONGODB_URL, DATABASE_NAME, SUPABASE_URL, SUPABASE_ANON_KEY, PORT
 
     Optional env vars:
-        ENVIRONMENT             local | preview | production (default: local)
-        RAILWAY_ENVIRONMENT     set automatically by Railway
-        ALLOWED_ORIGINS         comma-separated list of CORS origins
-        ANTHROPIC_API_KEY       only needed when LLM features are wired up
-        LLM_MODEL               defaults to claude-sonnet-4-20250514
-        INTERNAL_SECRET         shared secret for backend-to-backend calls
+        ENVIRONMENT                local | preview | production (default: local)
+        RAILWAY_ENVIRONMENT        set automatically by Railway
+        ALLOWED_ORIGINS            comma-separated list of CORS origins
+        ANTHROPIC_API_KEY          only needed when LLM features are wired up
+        LLM_MODEL                  defaults to claude-sonnet-4-20250514
+        INTERNAL_SECRET            shared secret for backend-to-backend calls
+        COLLABORATION_BACKEND_URL  URL of the project-level backend, used to
+                                   trigger WebSocket broadcasts for realtime
+                                   verification updates. When unset, webhooks
+                                   are skipped (frontend won't receive realtime
+                                   updates but the feature still works).
     """
 
     # ── Environment detection ─────────────────────────────────────────────────
@@ -105,6 +110,15 @@ class Settings(BaseSettings):
     # ── Backend-to-backend auth (for future internal calls) ───────────────────
     INTERNAL_SECRET: Optional[str] = os.getenv("INTERNAL_SECRET")
 
+    # ── Collaboration backend (for triggering realtime WebSocket broadcasts) ──
+    # URL of the project-level backend. When verification mutations happen, we
+    # POST to {COLLABORATION_BACKEND_URL}/api/v1/webhooks/verification-review-updated
+    # and the project-level backend fans the event out to all WebSocket clients
+    # in the affected project's room. When unset, webhook calls are skipped
+    # silently — the verification feature works, but other browser sessions
+    # won't see changes in realtime until they refresh.
+    COLLABORATION_BACKEND_URL: Optional[str] = os.getenv("COLLABORATION_BACKEND_URL")
+
     class Config:
         env_file       = ".env"
         case_sensitive = True
@@ -124,6 +138,7 @@ class Settings(BaseSettings):
         print(f"   Supabase URL:       {self.SUPABASE_URL}")
         print(f"   Anthropic Key:      {'set' if self.ANTHROPIC_API_KEY else 'not set (LLM disabled)'}")
         print(f"   Internal Secret:    {'set' if self.INTERNAL_SECRET else 'not set'}")
+        print(f"   Collab Backend:     {self.COLLABORATION_BACKEND_URL or 'not set (realtime disabled)'}")
 
     @staticmethod
     def _mask_uri(uri: str) -> str:
