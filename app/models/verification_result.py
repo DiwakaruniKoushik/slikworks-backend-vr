@@ -179,7 +179,7 @@ class VerificationResultResponse(VerificationResultBase):
 class ReviewerOverrideRequest(BaseModel):
     """PUT body for reviewer override on a row."""
     verdict:   Verdict
-    rationale: str = Field(..., min_length=1)
+    rationale: str = ""
 
     model_config = ConfigDict(populate_by_name=True)
 

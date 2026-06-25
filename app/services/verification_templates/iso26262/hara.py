@@ -1,3 +1,5 @@
+# app/services/verification_templates/iso26262/hara.py
+
 """
 Verification template for ISO 26262 HARA.
 
@@ -25,6 +27,14 @@ Counts:
     manual_only — formal-aspect questions are evaluated by the LLM with
     reviewer override available inline)
 
+Judgement criteria
+------------------
+Each question is seeded with built-in judgement criteria from
+`builtin_criteria.py` (canonical ISO 26262 HARA criteria). These bullets
+are copied into each new review at create time and may be edited per-review
+without affecting other reviews. Empty list (e.g. C-1.1) means no built-in
+criteria; users can add their own.
+
 Field naming convention
 -----------------------
 snapshot_fields use the camelCase keys that the data_loader writes into each
@@ -36,6 +46,9 @@ from typing import List
 from app.models.verification_review import (
     TemplateCriterion,
     TemplateQuestion,
+)
+from app.services.verification_templates.iso26262.builtin_criteria import (
+    get_builtin_criteria,
 )
 
 
@@ -81,6 +94,7 @@ def get_criteria() -> List[TemplateCriterion]:
                          "used and when it is incorrectly used in a foreseeable way)",
                     scope="per_scenario",
                     snapshot_fields=_SCENARIO_SNAPSHOT,
+                    judgement_criteria=get_builtin_criteria("C-1.1"),
                 ),
             ],
         ),
@@ -97,6 +111,7 @@ def get_criteria() -> List[TemplateCriterion]:
                          "using adequate techniques?",
                     scope="whole_document",
                     snapshot_fields=[],
+                    judgement_criteria=get_builtin_criteria("C-2.1"),
                 ),
                 TemplateQuestion(
                     question_id="C-2.2",
@@ -104,6 +119,7 @@ def get_criteria() -> List[TemplateCriterion]:
                          "conditions or behaviour that can be observed at the vehicle level?",
                     scope="per_hazard",
                     snapshot_fields=_HAZARD_SNAPSHOT,
+                    judgement_criteria=get_builtin_criteria("C-2.2"),
                 ),
                 TemplateQuestion(
                     question_id="C-2.3",
@@ -111,6 +127,7 @@ def get_criteria() -> List[TemplateCriterion]:
                          "relevant combinations of operational situations and hazards?",
                     scope="per_risk_assessment",
                     snapshot_fields=_RISK_ASSESS_BASE,
+                    judgement_criteria=get_builtin_criteria("C-2.3"),
                 ),
                 TemplateQuestion(
                     question_id="C-2.4",
@@ -118,6 +135,7 @@ def get_criteria() -> List[TemplateCriterion]:
                          "identified?",
                     scope="per_risk_assessment",
                     snapshot_fields=_RISK_ASSESS_BASE,
+                    judgement_criteria=get_builtin_criteria("C-2.4"),
                 ),
             ],
         ),
@@ -133,6 +151,7 @@ def get_criteria() -> List[TemplateCriterion]:
                     text="ISO 26262 §7.4.3.1 — Are all hazardous events classified?",
                     scope="per_risk_assessment",
                     snapshot_fields=_RISK_ASSESS_ALL_CLASS,
+                    judgement_criteria=get_builtin_criteria("C-3.1"),
                 ),
                 TemplateQuestion(
                     question_id="C-3.2",
@@ -140,6 +159,7 @@ def get_criteria() -> List[TemplateCriterion]:
                          "event? Severity shall be assigned to one of the severity classes.",
                     scope="per_risk_assessment",
                     snapshot_fields=_RISK_ASSESS_BASE + ["severity", "severityRationale"],
+                    judgement_criteria=get_builtin_criteria("C-3.2"),
                 ),
                 TemplateQuestion(
                     question_id="C-3.3",
@@ -148,6 +168,7 @@ def get_criteria() -> List[TemplateCriterion]:
                          "to one of the probability classes.",
                     scope="per_scenario",
                     snapshot_fields=["name"] + _EXPOSURE_SNAPSHOT,
+                    judgement_criteria=get_builtin_criteria("C-3.3"),
                 ),
                 TemplateQuestion(
                     question_id="C-3.4",
@@ -155,6 +176,7 @@ def get_criteria() -> List[TemplateCriterion]:
                          "shall not be considered when estimating the probability of exposure.",
                     scope="per_scenario",
                     snapshot_fields=["name"] + _EXPOSURE_SNAPSHOT,
+                    judgement_criteria=get_builtin_criteria("C-3.4"),
                 ),
                 TemplateQuestion(
                     question_id="C-3.5",
@@ -163,6 +185,7 @@ def get_criteria() -> List[TemplateCriterion]:
                          "the controllability classes.",
                     scope="per_risk_assessment",
                     snapshot_fields=_RISK_ASSESS_BASE + ["controllability", "controllabilityRationale"],
+                    judgement_criteria=get_builtin_criteria("C-3.5"),
                 ),
             ],
         ),
@@ -180,6 +203,7 @@ def get_criteria() -> List[TemplateCriterion]:
                          "exposure\", and \"controllability\"?",
                     scope="per_risk_assessment",
                     snapshot_fields=_RISK_ASSESS_ALL_CLASS,
+                    judgement_criteria=get_builtin_criteria("C-4.1"),
                 ),
                 TemplateQuestion(
                     question_id="C-4.2",
@@ -188,6 +212,7 @@ def get_criteria() -> List[TemplateCriterion]:
                          "inappropriate lowering of the ASIL of the corresponding safety goals?",
                     scope="whole_document",
                     snapshot_fields=[],
+                    judgement_criteria=get_builtin_criteria("C-4.2"),
                 ),
                 TemplateQuestion(
                     question_id="C-4.3",
@@ -197,6 +222,7 @@ def get_criteria() -> List[TemplateCriterion]:
                          "safety goal.",
                     scope="per_risk_assessment",
                     snapshot_fields=_RISK_ASSESS_BASE + ["asil", "safetyGoal", "safetyGoalId"],
+                    judgement_criteria=get_builtin_criteria("C-4.3"),
                 ),
                 TemplateQuestion(
                     question_id="C-4.4",
@@ -205,6 +231,7 @@ def get_criteria() -> List[TemplateCriterion]:
                          "the highest ASIL shall be assigned to the combined safety goal.",
                     scope="per_safety_goal",
                     snapshot_fields=_SAFETY_GOAL_SNAPSHOT,
+                    judgement_criteria=get_builtin_criteria("C-4.4"),
                 ),
                 TemplateQuestion(
                     question_id="C-4.5",
@@ -213,6 +240,7 @@ def get_criteria() -> List[TemplateCriterion]:
                          "the corresponding safe state(s) shall be specified.",
                     scope="per_safety_goal",
                     snapshot_fields=_SAFETY_GOAL_SNAPSHOT,
+                    judgement_criteria=get_builtin_criteria("C-4.5"),
                 ),
                 TemplateQuestion(
                     question_id="C-4.6",
@@ -221,6 +249,7 @@ def get_criteria() -> List[TemplateCriterion]:
                          "(Sheet: Safety Goal Spec.).",
                     scope="whole_document",
                     snapshot_fields=[],
+                    judgement_criteria=get_builtin_criteria("C-4.6"),
                 ),
             ],
         ),
@@ -241,6 +270,7 @@ def get_criteria() -> List[TemplateCriterion]:
                          "events?",
                     scope="whole_document",
                     snapshot_fields=[],
+                    judgement_criteria=get_builtin_criteria("C-5.1"),
                 ),
             ],
         ),
@@ -256,12 +286,14 @@ def get_criteria() -> List[TemplateCriterion]:
                     text="ISO 26262 §10.4.3-a — The document is precise and concise.",
                     scope="whole_document",
                     snapshot_fields=[],
+                    judgement_criteria=get_builtin_criteria("C-6.1"),
                 ),
                 TemplateQuestion(
                     question_id="C-6.2",
                     text="ISO 26262 §10.4.3-b — The document is structured in a clear manner.",
                     scope="whole_document",
                     snapshot_fields=[],
+                    judgement_criteria=get_builtin_criteria("C-6.2"),
                 ),
                 TemplateQuestion(
                     question_id="C-6.3",
@@ -269,12 +301,14 @@ def get_criteria() -> List[TemplateCriterion]:
                          "intended users.",
                     scope="whole_document",
                     snapshot_fields=[],
+                    judgement_criteria=get_builtin_criteria("C-6.3"),
                 ),
                 TemplateQuestion(
                     question_id="C-6.4",
                     text="ISO 26262 §10.4.3-d — The document is maintainable.",
                     scope="whole_document",
                     snapshot_fields=[],
+                    judgement_criteria=get_builtin_criteria("C-6.4"),
                 ),
             ],
         ),
@@ -291,6 +325,7 @@ def get_criteria() -> List[TemplateCriterion]:
                          "scope of the content.",
                     scope="whole_document",
                     snapshot_fields=[],
+                    judgement_criteria=get_builtin_criteria("C-7.1"),
                 ),
                 TemplateQuestion(
                     question_id="C-7.2",
@@ -298,6 +333,7 @@ def get_criteria() -> List[TemplateCriterion]:
                          "approver.",
                     scope="whole_document",
                     snapshot_fields=[],
+                    judgement_criteria=get_builtin_criteria("C-7.2"),
                 ),
                 TemplateQuestion(
                     question_id="C-7.3",
@@ -305,18 +341,21 @@ def get_criteria() -> List[TemplateCriterion]:
                          "each different revision (version) of a document.",
                     scope="whole_document",
                     snapshot_fields=[],
+                    judgement_criteria=get_builtin_criteria("C-7.3"),
                 ),
                 TemplateQuestion(
                     question_id="C-7.4",
                     text="ISO 26262 §10.4.5-d — The document has a change history.",
                     scope="whole_document",
                     snapshot_fields=[],
+                    judgement_criteria=get_builtin_criteria("C-7.4"),
                 ),
                 TemplateQuestion(
                     question_id="C-7.5",
                     text="ISO 26262 §10.4.5-e — The document has a status.",
                     scope="whole_document",
                     snapshot_fields=[],
+                    judgement_criteria=get_builtin_criteria("C-7.5"),
                 ),
             ],
         ),

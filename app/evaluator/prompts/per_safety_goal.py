@@ -24,7 +24,7 @@ makes that conditional explicit.
 
 from __future__ import annotations
 
-from typing import Any, Dict
+from typing import Any, Dict, List, Optional
 
 from app.evaluator.prompts.base import wrap_user_prompt
 
@@ -75,9 +75,10 @@ DO NOT default to failing just because safe_state is empty.
 
 def build_user_prompt(
     *,
-    question_id:   str,
-    question_text: str,
-    row:           Dict[str, Any],
+    question_id:        str,
+    question_text:      str,
+    row:                Dict[str, Any],
+    judgement_criteria: Optional[List[str]] = None,
 ) -> str:
     """
     Build the user prompt for one safety goal.
@@ -119,4 +120,5 @@ Derived from risk assessments:
         question_id=question_id,
         question_text=question_text,
         data_block=data_block,
+        judgement_criteria=judgement_criteria,
     )

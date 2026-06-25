@@ -13,7 +13,7 @@ Per-question guidance keys use the SLIKWORKS internal IDs (C-N.N).
 
 from __future__ import annotations
 
-from typing import Any, Dict
+from typing import Any, Dict, List, Optional
 
 from app.evaluator.prompts.base import wrap_user_prompt
 
@@ -80,9 +80,10 @@ not there for this specific rule.
 
 def build_user_prompt(
     *,
-    question_id:   str,
-    question_text: str,
-    row:           Dict[str, Any],
+    question_id:        str,
+    question_text:      str,
+    row:                Dict[str, Any],
+    judgement_criteria: Optional[List[str]] = None,
 ) -> str:
     """Build the user prompt for one operating scenario."""
     data_block = f"""\
@@ -104,4 +105,5 @@ OPERATING SCENARIO {row['operating_scenario_id']}:
         question_id=question_id,
         question_text=question_text,
         data_block=data_block,
+        judgement_criteria=judgement_criteria,
     )

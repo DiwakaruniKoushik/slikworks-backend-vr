@@ -192,8 +192,12 @@ class EvaluatorService:
             )
 
         # Build per-row evaluation tasks
-        criterion_id  = criterion["criterion_id"]
-        question_text = question["text"]
+        criterion_id       = criterion["criterion_id"]
+        question_text      = question["text"]
+        # Resolved at the question level — same criteria list applies to every
+        # row of this question. Empty list/None → no JUDGEMENT CRITERIA block
+        # in the prompt; LLM falls back to question text + platform guidance.
+        judgement_criteria = question.get("judgement_criteria") or []
 
         llm = get_llm_client()
         evaluated_by_label = f"llm:{llm.provider}:{llm.model}"
@@ -213,6 +217,7 @@ class EvaluatorService:
                 document_updated_at=document_updated_at,
                 evaluated_by_label=evaluated_by_label,
                 job_id=job_id,
+                judgement_criteria=judgement_criteria,
             )
             for row in rows
         ]
@@ -380,6 +385,7 @@ class EvaluatorService:
         document_updated_at: Optional[Any],
         evaluated_by_label:  str,
         job_id:              Optional[str],
+        judgement_criteria:  Optional[List[str]] = None,
     ) -> bool:
         """
         Evaluate one row. Returns True on success, False on failure.
@@ -431,6 +437,7 @@ class EvaluatorService:
                     question_id=question_id,
                     question_text=question_text,
                     row=row,
+                    judgement_criteria=judgement_criteria,
                 )
 
                 response = await llm.complete(

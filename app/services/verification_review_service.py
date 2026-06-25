@@ -105,15 +105,19 @@ class VerificationReviewService:
         if "name" not in doc or not doc.get("name"):
             doc["name"] = f"{doc.get('analysis_type', 'unknown').upper()} Verification"
 
-        # Defensive: backfill `scope` + `snapshot_fields` on any pre-existing
-        # questions that don't have them. These were added when the LLM evaluator
-        # workflow landed; legacy docs default to manual_only with no snapshot.
+        # Defensive: backfill `scope`, `snapshot_fields`, and `judgement_criteria`
+        # on any pre-existing questions that don't have them. Per the dev
+        # decision to skip a one-shot migration, old reviews start with empty
+        # criteria. Users can edit per-question or delete + recreate the review
+        # to pick up defaults from the latest template.
         for criterion in doc.get("criteria", []):
             for q in criterion.get("questions", []):
                 if "scope" not in q or not q.get("scope"):
                     q["scope"] = "manual_only"
                 if "snapshot_fields" not in q:
                     q["snapshot_fields"] = []
+                if "judgement_criteria" not in q:
+                    q["judgement_criteria"] = []
 
         return VerificationReviewResponse(**doc)
 
@@ -180,9 +184,10 @@ class VerificationReviewService:
         Create a new verification doc in `configuring` state, snapshotting the
         built-in criteria into the doc.
 
-        Each built-in question is persisted with its scope + snapshot_fields
-        from the template, so the LLM evaluator can dispatch correctly later
-        without re-reading the template.
+        Each built-in question is persisted with its scope, snapshot_fields, and
+        judgement_criteria from the template, so the LLM evaluator can dispatch
+        correctly without re-reading the template and so judgement criteria are
+        editable per-review without affecting the template or other reviews.
 
         Idempotent: if a doc already exists for (analysis_type, analysis_id),
         returns the existing doc unchanged.
@@ -211,17 +216,18 @@ class VerificationReviewService:
                 "description":  c.description,
                 "questions": [
                     {
-                        "question_id":     q.question_id,
-                        "text":            q.text,
-                        "source":          "builtin",
-                        "scope":           q.scope,
-                        "snapshot_fields": list(q.snapshot_fields),
-                        "added_by":        None,
-                        "added_at":        None,
-                        "answer":          None,
-                        "verdict":         None,
-                        "answered_by":     None,
-                        "answered_at":     None,
+                        "question_id":        q.question_id,
+                        "text":               q.text,
+                        "source":             "builtin",
+                        "scope":              q.scope,
+                        "snapshot_fields":    list(q.snapshot_fields),
+                        "judgement_criteria": list(q.judgement_criteria),
+                        "added_by":           None,
+                        "added_at":           None,
+                        "answer":             None,
+                        "verdict":            None,
+                        "answered_by":        None,
+                        "answered_at":        None,
                     }
                     for q in c.questions
                 ],
@@ -304,10 +310,9 @@ class VerificationReviewService:
         Add a custom question to a criterion. Returns the updated doc.
 
         Reviewer-supplied `scope` declares how the LLM (if configured) will
-        evaluate this question. `snapshot_fields` is left empty — the LLM
-        evaluator decides what to snapshot at evaluation time for custom
-        questions, since reviewers don't necessarily know the underlying
-        schema.
+        evaluate this question. `snapshot_fields` and `judgement_criteria`
+        start empty. Users can add criteria via the PUT judgement-criteria
+        route after adding the question.
 
         Built-in questions are immutable; this only adds new questions with
         `source="custom"`.
@@ -322,17 +327,18 @@ class VerificationReviewService:
             raise HTTPException(status_code=404, detail="Criterion not found")
 
         new_question = {
-            "question_id":     self._next_custom_question_id(criterion),
-            "text":            text.strip(),
-            "source":          "custom",
-            "scope":           scope,
-            "snapshot_fields": [],
-            "added_by":        added_by,
-            "added_at":        datetime.utcnow(),
-            "answer":          None,
-            "verdict":         None,
-            "answered_by":     None,
-            "answered_at":     None,
+            "question_id":        self._next_custom_question_id(criterion),
+            "text":               text.strip(),
+            "source":             "custom",
+            "scope":              scope,
+            "snapshot_fields":    [],
+            "judgement_criteria": [],
+            "added_by":           added_by,
+            "added_at":           datetime.utcnow(),
+            "answer":             None,
+            "verdict":            None,
+            "answered_by":        None,
+            "answered_at":        None,
         }
 
         now = datetime.utcnow()
@@ -450,6 +456,71 @@ class VerificationReviewService:
                 },
                 "$set": {"updated_at": now, "updated_by": updated_by},
             },
+            return_document=True,
+        )
+        if not result:
+            raise HTTPException(status_code=409, detail="Concurrent update conflict")
+        return self._to_response(result)
+
+    # ── Judgement criteria ────────────────────────────────────────────────────
+
+    async def update_judgement_criteria(
+        self,
+        review_id:    str,
+        criterion_id: str,
+        question_id:  str,
+        criteria:     List[str],
+        updated_by:   str,
+    ) -> VerificationReviewResponse:
+        """
+        Replace a question's judgement_criteria list. Works on BOTH built-in
+        and custom questions — judgement criteria are per-review and may be
+        customised by the reviewer regardless of question source.
+
+        Empty list is allowed (clears all criteria, LLM falls back to general
+        question text + platform guidance). Bullets are stripped of leading
+        "•" / "-" markers and surrounding whitespace; blank entries after
+        stripping are dropped.
+        """
+        doc = await self._get_raw_or_404(review_id)
+
+        criterion = next(
+            (c for c in doc.get("criteria", []) if c.get("criterion_id") == criterion_id),
+            None,
+        )
+        if criterion is None:
+            raise HTTPException(status_code=404, detail="Criterion not found")
+
+        question = next(
+            (q for q in criterion.get("questions", []) if q.get("question_id") == question_id),
+            None,
+        )
+        if question is None:
+            raise HTTPException(status_code=404, detail="Question not found")
+
+        # Normalise: strip whitespace + leading bullet/dash markers, drop blanks
+        cleaned: List[str] = []
+        for raw in criteria:
+            if not isinstance(raw, str):
+                continue
+            s = raw.strip().lstrip("•").lstrip("-").strip()
+            if s:
+                cleaned.append(s)
+
+        now = datetime.utcnow()
+        result = await self.col.find_one_and_update(
+            {"_id": doc["_id"]},
+            {
+                "$set": {
+                    "criteria.$[c].questions.$[q].judgement_criteria": cleaned,
+                    "updated_at": now,
+                    "updated_by": updated_by,
+                },
+            },
+            array_filters=[
+                {"c.criterion_id": criterion_id},
+                {"q.question_id":  question_id},
+            ],
             return_document=True,
         )
         if not result:

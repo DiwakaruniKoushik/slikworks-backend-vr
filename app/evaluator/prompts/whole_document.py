@@ -17,7 +17,7 @@ Per-question guidance keys use the SLIKWORKS internal IDs (C-N.N).
 from __future__ import annotations
 
 import json
-from typing import Any, Dict
+from typing import Any, Dict, List, Optional
 
 from app.evaluator.prompts.base import wrap_user_prompt
 
@@ -128,24 +128,57 @@ This is a multi-part question. Evaluate each part:
 
   (a) COMPLETENESS w.r.t. situations and hazards:
       Are there enough scenarios to cover the item's operating envelope?
-      Are there enough hazards to cover the functions in vehicle_info?
+      Are there enough hazards to cover the functions implied by the
+      vehicle type and automation type?
       Use counts and content — not strict numbers.
 
   (b) COMPLIANCE with item definition:
-      Per SLIKWORKS convention, the item is defined by vehicle_info +
-      assumptions. Are hazards / scenarios consistent with those?
+      Per SLIKWORKS convention, the item is defined by vehicle_info
+      (vehicle type, automation type) + assumptions. Are hazards /
+      scenarios consistent with those?
 
   (c) CONSISTENCY with related hazard analyses:
       Per SLIKWORKS convention, this is N/A. Do not penalise.
 
-  (d) CONSISTENCY of assigned ASILs with hazardous events:
-      Cross-check risk_assessments[].asil values:
-      - Are they present? (null ASILs → fail)
-      - Do severity / exposure / controllability combine into the stated
-        ASIL per ISO 26262-3 Table 4?
+  (d) CONSISTENCY of assigned ASILs with HAZARDOUS EVENTS:
+      Per ISO 26262, a "hazardous event" is one row of risk_assessments
+      — a specific (hazard × operating_scenario) pairing. Each row has
+      its own hazardous_event description, S, E, C, and ASIL.
 
-Single verdict, combine the four parts. Cite which parts pass/fail in
-your rationale.
+      The check here is: for each hazardous event, does the assigned
+      ASIL plausibly reflect the severity of the described event in
+      that specific scenario?
+
+      Use the hazardous_event text + severity_rationale + scenario
+      description to judge plausibility. Examples:
+      - "Loss of braking at highway speed" rated ASIL QM → implausibly
+        low, fail with rationale.
+      - "Brief audio glitch in infotainment while parked" rated ASIL D
+        → implausibly high, fail with rationale.
+      - "Unintended acceleration on highway" rated ASIL D with S3/E4
+        severity rationale citing collision risk → plausible, pass.
+
+      ALSO check: is an ASIL present on every risk_assessment row?
+      Null/missing → fail.
+
+      DO NOT recompute ASIL from S/E/C numerically. That arithmetic
+      check is performed deterministically by C-4.1 and is not your
+      job here. You are judging whether the hazardous event AS
+      DESCRIBED justifies the ASIL AS ASSIGNED.
+
+      DO NOT flag as "inconsistent":
+      - The same hazard having different ASILs across different
+        scenarios. This is EXPECTED — different operational situations
+        have different exposure (E) and often different controllability
+        (C), so the resulting ASILs naturally differ. A hazard with
+        ASIL D on the highway and ASIL B in parking is CORRECT.
+      - A safety goal having a higher ASIL than some of its contributing
+        hazardous events. Safety goals MUST take the highest ASIL of
+        their contributors (ISO §7.4.4.4) — that's a C-4.4 concern.
+
+Single verdict, combine the four parts. Cite which parts pass/fail
+in your rationale. If parts (a), (b), and (d) all pass and (c) is
+n/a, the overall verdict is pass.
 """,
 
     # ─── C-6.1 — precise and concise ────────────────────────────────────────
@@ -289,9 +322,10 @@ Check the `Status:` field in the metadata block:
 
 def build_user_prompt(
     *,
-    question_id:   str,
-    question_text: str,
-    row:           Dict[str, Any],
+    question_id:        str,
+    question_text:      str,
+    row:                Dict[str, Any],
+    judgement_criteria: Optional[List[str]] = None,
 ) -> str:
     """Build the user prompt for the whole document."""
     counts = row.get("counts") or {}
@@ -302,9 +336,6 @@ def build_user_prompt(
     vi_block = "\n".join([
         f"  Vehicle type:       {vi.get('vehicle_type') or '—'}",
         f"  Automation:         {vi.get('automation_type') or '—'}",
-        f"  Max acceleration:   {vi.get('max_acceleration') if vi.get('max_acceleration') is not None else '—'} m/s²",
-        f"  Max deceleration:   {vi.get('max_deceleration') if vi.get('max_deceleration') is not None else '—'} m/s²",
-        f"  Max speed:          {vi.get('max_speed') if vi.get('max_speed') is not None else '—'} km/h",
     ])
 
     asm_lines = [
@@ -375,4 +406,5 @@ SAFETY GOALS (aggregated from risk assessments):
         question_id=question_id,
         question_text=question_text,
         data_block=data_block,
+        judgement_criteria=judgement_criteria,
     )

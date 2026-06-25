@@ -33,21 +33,21 @@ logger = logging.getLogger(__name__)
 # UpdateType taxonomy — must match what the project-level backend's
 # VerificationReviewUpdatedWebhook accepts.
 UpdateType = Literal[
-    "started",            # review transitioned configuring → in_progress + job queued
-    "completed",          # review marked completed
-    "uncompleted",        # review reopened (completed → in_progress)
-    "rename",             # review renamed
-    "question_added",     # custom question added
-    "question_updated",   # custom question text/scope changed
-    "question_deleted",   # custom question removed
-    "question_regenerated",  # one question's rows re-evaluated (job finished)
-    "row_regenerated",    # one row re-evaluated (synchronous)
-    "override_applied",   # reviewer override set on a row
-    "override_cleared",   # reviewer override removed from a row
-    "job_progress",       # background job updated progress (running / completed / failed)
-    "general",            # catch-all for anything not listed above
+    "started",
+    "completed",
+    "uncompleted",
+    "rename",
+    "question_added",
+    "question_updated",
+    "question_deleted",
+    "question_regenerated",
+    "row_regenerated",
+    "override_applied",
+    "override_cleared",
+    "job_progress",
+    "judgement_criteria_updated",
+    "general",
 ]
-
 
 async def trigger_verification_review_update_webhook(
     *,

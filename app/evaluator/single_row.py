@@ -45,7 +45,8 @@ async def evaluate_single_row(
     Re-evaluate one specific row of one question.
 
     Steps:
-      1. Look up the review + question (resolves scope + question text)
+      1. Look up the review + question (resolves scope + question text +
+         judgement criteria)
       2. Load all rows for the scope
       3. Find the specific row matching row_key
       4. Call the LLM
@@ -91,6 +92,11 @@ async def evaluate_single_row(
             detail=f"Row {row_key} not found in current HARA (entity may have been deleted)",
         )
 
+    # Pull judgement criteria off the question doc. Empty list/None → no
+    # JUDGEMENT CRITERIA block in the prompt; LLM falls back to question
+    # text + platform guidance.
+    judgement_criteria = question.get("judgement_criteria") or []
+
     llm = get_llm_client()
     evaluated_by_label = f"llm:{llm.provider}:{llm.model}"
 
@@ -98,6 +104,7 @@ async def evaluate_single_row(
         question_id=question_id,
         question_text=question["text"],
         row=target_row,
+        judgement_criteria=judgement_criteria,
     )
 
     try:

@@ -1,3 +1,5 @@
+# app/models/verification_review.py
+
 """
 Pydantic v2 models for verification reviews.
 
@@ -73,12 +75,16 @@ QuestionScope       = Literal[
 # ── Templates (what the frontend renders before any doc exists) ───────────────
 
 class TemplateQuestion(BaseModel):
-    question_id:     str = Field(..., serialization_alias="questionId")
-    text:            str
-    scope:           QuestionScope
+    question_id:        str = Field(..., serialization_alias="questionId")
+    text:               str
+    scope:              QuestionScope
     # Entity fields snapshotted at evaluation time for staleness detection.
     # Empty for `whole_document` and `manual_only` (no per-row snapshot).
-    snapshot_fields: List[str] = Field(default_factory=list, serialization_alias="snapshotFields")
+    snapshot_fields:    List[str] = Field(default_factory=list, serialization_alias="snapshotFields")
+    # Judgement criteria — bullets the LLM evaluates against. Seeded from
+    # builtin_criteria at template build time. Empty list = no criteria; the
+    # LLM falls back to the question text + platform guidance.
+    judgement_criteria: List[str] = Field(default_factory=list, serialization_alias="judgementCriteria")
 
     model_config = ConfigDict(populate_by_name=True, serialize_by_alias=True)
 
@@ -104,22 +110,28 @@ class TemplateResponse(BaseModel):
 
 class VerificationQuestion(BaseModel):
     """One question on one criterion in a verification doc."""
-    question_id:     str                    = Field(..., alias="questionId",     serialization_alias="questionId")
-    text:            str
-    source:          QuestionSource
+    question_id:        str                    = Field(..., alias="questionId",        serialization_alias="questionId")
+    text:               str
+    source:             QuestionSource
     # Scope and snapshot_fields are persisted on every question (built-in and
     # custom) so the LLM evaluator + staleness diff have everything they need
     # without re-reading the template. Custom questions get scope set when the
     # reviewer adds the question; snapshot_fields starts empty (the LLM can
     # decide what to snapshot at evaluation time).
-    scope:           QuestionScope
-    snapshot_fields: List[str]              = Field(default_factory=list, alias="snapshotFields", serialization_alias="snapshotFields")
-    added_by:        Optional[str]          = Field(None, alias="addedBy",       serialization_alias="addedBy")
-    added_at:        Optional[datetime]     = Field(None, alias="addedAt",       serialization_alias="addedAt")
-    answer:          Optional[str]          = None
-    verdict:         Optional[Verdict]      = None
-    answered_by:     Optional[str]          = Field(None, alias="answeredBy",    serialization_alias="answeredBy")
-    answered_at:     Optional[datetime]     = Field(None, alias="answeredAt",    serialization_alias="answeredAt")
+    scope:              QuestionScope
+    snapshot_fields:    List[str]              = Field(default_factory=list, alias="snapshotFields",     serialization_alias="snapshotFields")
+    # Judgement criteria — bullets the LLM evaluates against for this question
+    # on THIS review. Initialised from the template at create time; users may
+    # edit (or clear) per-review without affecting other reviews. Empty list
+    # means no criteria; the LLM falls back to general question text + platform
+    # guidance for the question. Works on both built-in and custom questions.
+    judgement_criteria: List[str]              = Field(default_factory=list, alias="judgementCriteria",  serialization_alias="judgementCriteria")
+    added_by:           Optional[str]          = Field(None, alias="addedBy",          serialization_alias="addedBy")
+    added_at:           Optional[datetime]     = Field(None, alias="addedAt",          serialization_alias="addedAt")
+    answer:             Optional[str]          = None
+    verdict:            Optional[Verdict]      = None
+    answered_by:        Optional[str]          = Field(None, alias="answeredBy",       serialization_alias="answeredBy")
+    answered_at:        Optional[datetime]     = Field(None, alias="answeredAt",       serialization_alias="answeredAt")
 
     model_config = ConfigDict(populate_by_name=True, serialize_by_alias=True)
 
@@ -213,5 +225,23 @@ class UpdateCustomQuestionRequest(BaseModel):
     """
     text:  str                     = Field(..., min_length=1)
     scope: Optional[QuestionScope] = None
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class UpdateJudgementCriteriaRequest(BaseModel):
+    """
+    PUT body for replacing a question's judgement_criteria. Each entry is one
+    bullet point. Empty list clears all criteria (LLM falls back to general
+    question text + platform guidance).
+
+    Works on BOTH built-in and custom questions — judgement criteria are
+    per-review and may be customised regardless of question source.
+    """
+    judgement_criteria: List[str] = Field(
+        default_factory=list,
+        alias="judgementCriteria",
+        max_length=50,   # sane upper bound; real-world criteria are 1-5 bullets
+    )
 
     model_config = ConfigDict(populate_by_name=True)

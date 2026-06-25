@@ -53,6 +53,7 @@ from app.models.verification_review import (
     CreateVerificationReviewRequest,
     TemplateResponse,
     UpdateCustomQuestionRequest,
+    UpdateJudgementCriteriaRequest,
     UpdateReviewRequest,
     VerificationReviewResponse,
 )
@@ -297,6 +298,46 @@ async def delete_custom_question(
         review_id=review_id,
         user_email=ctx["email"],
         update_type="question_deleted",
+        metadata={"criterionId": criterion_id, "questionId": question_id},
+    )
+    return updated
+
+# ── Judgement criteria ───────────────────────────────────────────────────────
+
+@router.put(
+    "/{review_id}/criteria/{criterion_id}/questions/{question_id}/judgement-criteria",
+    response_model=VerificationReviewResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def update_judgement_criteria(
+    review_id:    str,
+    criterion_id: str,
+    question_id:  str,
+    payload:      UpdateJudgementCriteriaRequest,
+    ctx:          ProjectRoleContext = Depends(require_reviewer_or_admin),
+    db:           AsyncIOMotorDatabase = Depends(get_db),
+):
+    """
+    Replace the judgement criteria for one question on a review. Works on
+    BOTH built-in and custom questions — criteria are per-review and may be
+    customised independently of the question source.
+
+    Empty list clears criteria entirely. The LLM evaluator then falls back
+    to general question text + platform guidance for that question.
+    """
+    service = VerificationReviewService(db)
+    updated = await service.update_judgement_criteria(
+        review_id=review_id,
+        criterion_id=criterion_id,
+        question_id=question_id,
+        criteria=payload.judgement_criteria,
+        updated_by=ctx["email"],
+    )
+    await trigger_verification_review_update_webhook(
+        project_id=ctx["project_id"],
+        review_id=review_id,
+        user_email=ctx["email"],
+        update_type="judgement_criteria_updated",
         metadata={"criterionId": criterion_id, "questionId": question_id},
     )
     return updated
