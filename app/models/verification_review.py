@@ -49,24 +49,38 @@ class PyObjectId(ObjectId):
 
 # ── Literal types ─────────────────────────────────────────────────────────────
 
-AnalysisType        = Literal["hara"]              # extend with "fmea", "stpa", ... as we add analyses
+AnalysisType        = Literal["hara", "fmea"]              # extend with "fmea", "stpa", ... as we add analyses
 Standard            = Literal["iso26262"]          # extend with "iso21448", "iso12100", ... later
 ReviewStatus        = Literal["configuring", "in_progress", "completed"]
 QuestionSource      = Literal["builtin", "custom"]
 Verdict             = Literal["pass", "fail", "conditionally_pass", "n/a"]
 
-# Scope declares HOW the question is evaluated:
+# Scope declares HOW the question is evaluated.
+#
+# HARA scopes:
 #   per_hazard           → one row per hazard
 #   per_scenario         → one row per operating scenario
 #   per_risk_assessment  → one row per (hazard × scenario) pair
 #   per_safety_goal      → one row per safety goal
-#   whole_document       → single verdict for the HARA as a whole
+#
+# FMEA scopes (chunk A — added for restructured F-1 / F-2 / F-3 questions):
+#   per_row              → one row per detection control row in the form sheet
+#                          (the natural unit of FMEA analysis — RPN, S/O/D
+#                          and action priority all live at this grain)
+#   per_component        → one row per architecture component
+#                          (used by F-2.1: every component must have ≥1
+#                          failure mode in the form sheet)
+#
+# Cross-analysis scopes:
+#   whole_document       → single verdict for the entire analysis
 #   manual_only          → reviewer-only judgement, no LLM/auto evaluation
 QuestionScope       = Literal[
     "per_hazard",
     "per_scenario",
     "per_risk_assessment",
     "per_safety_goal",
+    "per_row",
+    "per_component",
     "whole_document",
     "manual_only",
 ]

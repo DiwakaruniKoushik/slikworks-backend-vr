@@ -14,9 +14,9 @@ Each per-scope builder calls `wrap_user_prompt` to assemble the final
 prompt. The assembled order is:
 
   1. QUESTION       — the question_text, prefixed with the ISO clause
-  2. HARA DATA      — the data_block built by the per-scope builder
+  2. ANALYSIS DATA  — the data_block built by the per-scope builder
   3. JUDGEMENT      — bullet criteria from the review's question
-     CRITERIA         (user-editable, seeded from the Excel-derived defaults).
+     CRITERIA         (user-editable, seeded from the standard-derived defaults).
                       Optional — omitted if the question has no criteria set.
   4. PLATFORM       — developer-curated, platform-specific guidance
      GUIDANCE         (QUESTION_GUIDANCE inside each builder). Already
@@ -27,8 +27,8 @@ prompt. The assembled order is:
 
 Why criteria appear BEFORE platform guidance
 --------------------------------------------
-Some judgement criteria conflict with SLIKWORKS conventions (e.g. C-4.6's
-"Safety Goal Spec sheet" bullet vs the platform's "always return n/a"
+Some judgement criteria conflict with SLIKWORKS conventions (e.g. HARA's
+C-4.6 "Safety Goal Spec sheet" bullet vs the platform's "always return n/a"
 guidance). Placing the platform guidance last and tagging it as
 precedence-winning ensures the LLM resolves conflicts in favour of what
 SLIKWORKS can actually evaluate.
@@ -44,13 +44,15 @@ from app.evaluator.verdict_schema import VERDICT_RUBRIC
 SYSTEM_PROMPT = """\
 You are an ISO 26262 functional safety verification expert.
 
-You are reviewing a HARA (Hazard Analysis and Risk Assessment) document
-against a verification question derived from ISO 26262 Part 3 Clause 7.
+You are reviewing an ISO 26262 safety analysis (e.g. HARA, FMEA) against
+a verification question derived from the relevant clause of the standard.
+The user prompt will identify both the question and the analysis data
+slice you must evaluate.
 
 Your job:
 - Read the question.
-- Read the HARA data slice provided.
-- Decide whether the HARA satisfies the question for this specific row.
+- Read the analysis data slice provided.
+- Decide whether the analysis satisfies the question for this specific row.
 - Respond ONLY by emitting a structured verdict matching the schema.
 
 Be technically rigorous AND concise. If something is missing or wrong,
@@ -58,8 +60,8 @@ say "fail" and explain in 2-3 sentences precisely what's missing and
 what the reviewer needs to change. A reviewer needs an actionable answer,
 not a multi-paragraph essay. Do not soften your verdicts; do not pad them.
 
-Do not invent facts that aren't in the HARA data shown to you. If the
-HARA omits something the question asks about, the absence itself is
+Do not invent facts that aren't in the analysis data shown to you. If the
+analysis omits something the question asks about, the absence itself is
 your evidence — say "fail" because the information isn't present.
 
 RATIONALE STYLE (MANDATORY)
@@ -79,6 +81,7 @@ REFERENCES (CRITICAL — strict schema)
 When you cite specific entities in your `references` array, the
 `entity_type` field MUST be exactly ONE of these literal strings:
 
+  HARA entity types:
   - "hazard"          — for hazards (entity_id is the human-readable hazard
                         id like "H001")
   - "scenario"        — for operating scenarios (entity_id is the OS id
@@ -91,7 +94,22 @@ When you cite specific entities in your `references` array, the
                         or "risk_assessment" — those are NOT valid types.
   - "safety_goal"     — for safety goals (entity_id is "SG-001" etc.)
   - "vehicle_info"    — when citing vehicle information
-  - "whole_document"  — when citing the HARA as a whole
+
+  FMEA entity types:
+  - "component"         — architecture component (entity_id is the
+                          component id or name)
+  - "failure_mode"      — failure mode on a component
+  - "effect"            — effect on a failure mode
+  - "cause"             — cause on an effect
+  - "detection_control" — detection control on a cause
+  - "safety_measure"    — a safety measure (DC's safety_measure_ids)
+  - "system_effect"     — a system-level effect
+  - "assumption"        — a user-defined assumption (entity_id is the
+                          assumption id like "A-001")
+  - "template"          — the FMEA's applied template
+
+  Cross-analysis:
+  - "whole_document"  — when citing the analysis as a whole
 
 Any other string for `entity_type` will be rejected. If you would have
 written "hazardous_event", write "assessment" instead. If you would have
@@ -111,7 +129,7 @@ def _format_judgement_criteria_block(criteria: List[str]) -> str:
         return ""
     bullets = "\n".join(f"  • {c}" for c in criteria)
     return f"""\
-JUDGEMENT CRITERIA (evaluate the HARA against EACH bullet below):
+JUDGEMENT CRITERIA (evaluate the analysis against EACH bullet below):
 {bullets}
 
 Address each criterion in your rationale. A failure on any single
@@ -119,7 +137,7 @@ criterion is sufficient to fail the question unless the criterion
 clearly does not apply to this row.
 
 Note: any PLATFORM-SPECIFIC GUIDANCE shown immediately below the
-HARA data takes precedence over these criteria if the two conflict.
+analysis data takes precedence over these criteria if the two conflict.
 """
 
 
@@ -143,7 +161,7 @@ def wrap_user_prompt(
 
     sections = [
         f"QUESTION (ISO 26262 clause {question_id}):\n{question_text}",
-        f"HARA DATA TO EVALUATE:\n{data_block}",
+        f"ANALYSIS DATA TO EVALUATE:\n{data_block}",
     ]
     if criteria_block:
         sections.append(criteria_block)

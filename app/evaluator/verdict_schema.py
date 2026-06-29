@@ -42,7 +42,7 @@ VERDICT_SCHEMA: Dict[str, Any] = {
                 "pass — fully satisfies the question.\n"
                 "fail — does not satisfy. Rationale must explain what's missing.\n"
                 "conditionally_pass — partially satisfies. Rationale must explain what's borderline.\n"
-                "n/a — question is not applicable to this row/HARA."
+                "n/a — question is not applicable to this row/analysis."
             ),
         },
         "rationale": {
@@ -61,7 +61,7 @@ VERDICT_SCHEMA: Dict[str, Any] = {
         "references": {
             "type": "array",
             "description": (
-                "HARA entities the rationale cites, for deep-link rendering. "
+                "Analysis entities the rationale cites, for deep-link rendering. "
                 "Empty list is acceptable for whole_document verdicts that "
                 "don't reference specific rows."
             ),
@@ -71,11 +71,24 @@ VERDICT_SCHEMA: Dict[str, Any] = {
                     "entityType": {
                         "type": "string",
                         "enum": [
+                            # HARA entities
                             "hazard",
                             "scenario",
                             "assessment",
                             "safety_goal",
                             "vehicle_info",
+                            # FMEA entities — emitted by FMEA prompt builders only.
+                            # HARA prompts continue to use the HARA types above.
+                            "component",
+                            "failure_mode",
+                            "effect",
+                            "cause",
+                            "detection_control",
+                            "safety_measure",
+                            "system_effect",
+                            "assumption",
+                            "template",
+                            # Cross-analysis catch-all
                             "whole_document",
                         ],
                     },
@@ -120,7 +133,7 @@ Verdict rubric:
   Rationale = 2-3 sentences total: one stating what's borderline, one
   stating what would tighten it to a clean pass. Same tone as fail.
 
-- "n/a": The question is genuinely not applicable to this row or HARA
+- "n/a": The question is genuinely not applicable to this row or analysis
   (e.g. a safety-goal-scope question on a HARA with no safety goals).
   Rationale = ONE sentence explaining why it doesn't apply.
 
@@ -128,7 +141,7 @@ LENGTH CAP: rationale must be under 400 characters. Be concise. The reviewer
 needs an actionable answer, not an essay. No bullet points, no headings,
 no multi-paragraph explanations.
 
-For "fail" and "conditionally_pass", include the most relevant HARA
+For "fail" and "conditionally_pass", include the most relevant analysis
 entities you reference in the `references` array so the reviewer can
 deep-link to them.
 """

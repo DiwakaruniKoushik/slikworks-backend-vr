@@ -53,11 +53,23 @@ class PyObjectId(ObjectId):
 Verdict = Literal["pass", "fail", "conditionally_pass", "n/a"]
 
 EntityType = Literal[
+    # HARA entity types
     "hazard",
     "scenario",
     "assessment",
     "safety_goal",
     "vehicle_info",
+    # FMEA entity types — emitted by FMEA verification result references.
+    # Even though FMEA currently uses whole_document scope only, the LLM's
+    # verdicts cite specific form-sheet entities (component, failure mode,
+    # effect, cause, detection control) via the references[] array. Mirror
+    # of the EntityType union in frontend types/verificationReview.ts (chunk 4a).
+    "component",
+    "failure_mode",
+    "effect",
+    "cause",
+    "detection_control",
+    # Cross-analysis — both HARA and FMEA use whole_document for review-level scopes
     "whole_document",
 ]
 

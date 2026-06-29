@@ -5,8 +5,8 @@ EvaluatorService — orchestrates verification evaluation.
 
 Given a verification review + a question, this service:
     1. Looks up the question's scope from the review doc
-    2. Loads the right HARA data slice via HaraDataLoader
-    3. Builds per-row prompts via the dispatched prompt builder
+    2. Loads the right analysis data slice via the per-analysis data loader
+    3. Builds per-row prompts via the dispatched prompt builder (when needed)
     4. Calls the configured LLMClient for each row, in parallel
        (capped by EVAL_MAX_CONCURRENCY)
     5. Persists each result via VerificationResultService
@@ -24,6 +24,28 @@ via the override endpoint.
 Concurrency knobs:
     EVAL_MAX_CONCURRENCY            — in-flight LLM calls per question (default 10)
     EVAL_MAX_QUESTION_CONCURRENCY   — concurrent questions in bulk eval (default 3)
+
+Analysis dispatch
+-----------------
+Data loader + prompt builder selection both key off `review.analysis_type`.
+At chunk 3b the only registered analysis_type is "hara"; chunk 3c adds the
+FMEA branch in `_get_loader` and chunk 3d registers the FMEA prompt
+builders. Unknown analysis types raise HTTP 500.
+
+Deterministic-only scopes
+-------------------------
+Some (analysis_type, scope) combinations have NO registered LLM prompt
+builder by design — every question at that scope is deterministic. The
+canonical example is ("fmea", "per_component"): F-2.1 is the sole
+per_component question and is fully deterministic, so registering an LLM
+builder for it would be dead code.
+
+For those scopes the builder lookup may return None. The deterministic
+fast path in _evaluate_one_row handles every row; if a row ever falls
+through to the LLM path with builder=None, that's a configuration error
+(question is neither in the deterministic registry nor has an LLM
+builder) and we log + count as failure rather than crashing the whole
+evaluation.
 """
 
 from __future__ import annotations
@@ -39,9 +61,15 @@ from fastapi import HTTPException
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from app.evaluator import row_key as rowkey
-from app.evaluator.data_loader import HaraDataLoader, HaraNotFoundError
+from app.evaluator.data_loaders import (
+    HaraDataLoader, 
+    HaraNotFoundError,
+    FmeaDataLoader,
+    FmeaNotFoundError,
+)
 from app.evaluator.deterministic_checks import try_deterministic_verdict
-from app.evaluator.prompts import BUILDERS, SYSTEM_PROMPT
+from app.evaluator.fmea_deterministic_checks import try_fmea_deterministic_verdict
+from app.evaluator.prompts import SYSTEM_PROMPT, get_builder
 from app.evaluator.verdict_schema import VERDICT_SCHEMA
 from app.llm import LLMClient, LLMError, LLMMessage, get_llm_client
 from app.services.verification_job_service import VerificationJobService
@@ -50,6 +78,37 @@ from app.services.verification_result_service import VerificationResultService
 
 log = logging.getLogger(__name__)
 
+
+# ── Data loader dispatch ─────────────────────────────────────────────────────
+
+def _get_loader(
+    analysis_type: str,
+    db: AsyncIOMotorDatabase,
+    analysis_id: str,
+):
+    """
+    Return the right data loader for the analysis type.
+
+    Currently registered:
+        - "hara" → HaraDataLoader (HARA's hara_studies + related collections)
+        - "fmea" → FmeaDataLoader (FMEA's analyses collection)
+
+    All loaders share the same public interface: `load_whole_document_row()`
+    plus optionally `load_per_<scope>_rows()` for analyses that support
+    per-entity scopes. HARA exposes all five HARA scopes;
+    FMEA exposes whole_document, per_row, per_component.
+
+    Raises ValueError for unknown analysis types. Callers should catch
+    and convert to HTTP 500 — an unknown analysis_type on a stored
+    review doc is a configuration error, not a user error.
+    """
+    if analysis_type == "hara":
+        return HaraDataLoader(db, analysis_id)
+    if analysis_type == "fmea":
+        return FmeaDataLoader(db, analysis_id)
+    raise ValueError(
+        f"No data loader registered for analysis_type={analysis_type!r}"
+    )
 
 # ── Configuration ─────────────────────────────────────────────────────────────
 
@@ -156,25 +215,52 @@ class EvaluatorService:
                 skipped_reason="manual_only",
             )
 
-        builder = BUILDERS.get(scope)
-        if builder is None:
+        # Analysis-type-aware dispatch (chunk 3b). Both the prompt builder
+        # and the data loader are picked based on review.analysis_type.
+        analysis_type = review.get("analysis_type")
+        if not analysis_type:
             raise HTTPException(
                 status_code=500,
-                detail=f"No prompt builder for scope {scope!r} (question {question_id})",
+                detail=f"Review {review_id} has no analysis_type",
             )
 
-        # Look up the HARA + load the rows for this scope
-        hara_id = review.get("analysis_id")
-        if not hara_id:
+        # Builder lookup is deferred / optional — deterministic-only scopes
+        # (e.g. FMEA per_component, where F-2.1 is the sole question and is
+        # fully deterministic) have no registered LLM builder, and we must
+        # not crash here. _evaluate_one_row uses the deterministic fast
+        # path first; only if it declines a row do we need a builder.
+        # If a row needs the LLM path with builder=None, _evaluate_one_row
+        # surfaces a clear configuration error per-row.
+        builder = None
+        try:
+            builder = get_builder(analysis_type, scope)
+        except KeyError:
+            # No LLM builder for this scope — that's acceptable for
+            # deterministic-only scopes. Per-row LLM-path crashes are
+            # handled inside _evaluate_one_row.
+            log.info(
+                "No LLM builder for analysis_type=%s scope=%s — relying on "
+                "deterministic fast path for question %s.",
+                analysis_type, scope, question_id,
+            )
+
+        analysis_id = review.get("analysis_id")
+        if not analysis_id:
             raise HTTPException(
                 status_code=500,
                 detail=f"Review {review_id} has no analysis_id",
             )
 
-        loader = HaraDataLoader(self.db, hara_id)
+        try:
+            loader = _get_loader(analysis_type, self.db, analysis_id)
+        except ValueError as e:
+            raise HTTPException(status_code=500, detail=str(e))
+
         try:
             rows, document_updated_at = await self._load_rows_for_scope(loader, scope)
-        except HaraNotFoundError as e:
+        except (HaraNotFoundError, FmeaNotFoundError) as e:
+            # Either loader raises its own NotFound when the source analysis
+            # doc is missing. Both surface as HTTP 404.
             raise HTTPException(status_code=404, detail=str(e))
 
         if not rows:
@@ -392,19 +478,45 @@ class EvaluatorService:
         Persists the result on success. Errors are logged and counted
         but never raised (a single row failure shouldn't abort the
         whole question).
+
+        Builder may be None for deterministic-only scopes (see class
+        docstring). The deterministic fast path runs first; if it
+        declines AND builder is None, the row fails with a clear
+        configuration-error log.
         """
         async with sem:
             row_key_str = self._build_row_key(scope, row)
 
             # ── Deterministic fast path ─────────────────────────────────────
-            # Some questions (C-3.1 presence check, C-4.1 ISO 26262-3 Table 4
-            # ASIL consistency) are pure table lookups. Compute the verdict in
-            # Python and skip the LLM entirely. Saves output tokens (Stage 4's
-            # binding constraint), eliminates LLM hallucination on a fixed
-            # table, and is auditable — the rationale cites the exact rule.
+            # Some questions are pure table or presence checks rather than
+            # LLM judgments. Compute the verdict in Python and skip the
+            # LLM entirely. Saves output tokens (Stage 4's binding
+            # constraint), eliminates LLM hallucination on numeric/lookup
+            # comparisons, faster (no round-trip), auditable (rationale
+            # cites the exact rule applied).
+            #
+            # HARA deterministic questions: C-3.1, C-4.1, C-4.3
+            #     — ISO 26262-3 Table 4 ASIL consistency and presence checks
+            # FMEA deterministic questions: F-1.2, F-2.1, F-2.4, F-3.3, F-3.5
+            #     — RPN/action_priority, per-component failure modes,
+            #       rationale presence (chunk B)
+            #
+            # We try HARA first, then FMEA. Question-ID prefixes (C-* vs F-*)
+            # are disjoint so the two checks never both match.
             deterministic = try_deterministic_verdict(question_id, scope, row)
+            if deterministic is None:
+                deterministic = try_fmea_deterministic_verdict(question_id, scope, row)
+
             if deterministic is not None:
                 verdict, rationale, refs = deterministic
+                # Identify the source so the UI can show which rule fired.
+                # Caller can also use this to distinguish deterministic vs
+                # LLM-judged rows for audit reporting.
+                if question_id.startswith("F-"):
+                    evaluator_label = "deterministic:fmea-builtin"
+                else:
+                    evaluator_label = "deterministic:iso26262-table-4"
+
                 try:
                     await self.result_service.upsert_result(
                         review_id=review_id,
@@ -417,7 +529,7 @@ class EvaluatorService:
                         snapshot=row.get("snapshot", {}) or {},
                         document_updated_at=None,
                         content_hash=None,
-                        evaluated_by="deterministic:iso26262-table-4",
+                        evaluated_by=evaluator_label,
                         tokens_in=0,
                         tokens_out=0,
                         latency_ms=0,
@@ -431,6 +543,25 @@ class EvaluatorService:
                     if job_id:
                         await self.job_service.increment_progress(job_id, failed=1)
                     return False
+
+            # ── LLM path ────────────────────────────────────────────────────
+            # Builder may be None if the (analysis_type, scope) pair has no
+            # registered LLM builder. That's only valid if every row was
+            # handled by the deterministic fast path above. If we reach here
+            # with builder=None, the question is misconfigured — either
+            # register an LLM builder for this scope OR add the question to
+            # the deterministic registry.
+            if builder is None:
+                log.error(
+                    "Row %s for question %s: no LLM builder registered for "
+                    "analysis_type/scope, and deterministic fast path declined "
+                    "this row. Configuration error — either register an LLM "
+                    "builder or add %s to the deterministic registry.",
+                    row_key_str, question_id, question_id,
+                )
+                if job_id:
+                    await self.job_service.increment_progress(job_id, failed=1)
+                return False
 
             try:
                 user_prompt = builder(
@@ -527,20 +658,34 @@ class EvaluatorService:
             return rowkey.assessment_key(row["row_key_id_a"], row["row_key_id_b"])
         if scope == "per_safety_goal":
             return rowkey.safety_goal_key(row["row_key_id"])
+        # FMEA scopes (chunk A)
+        if scope == "per_row":
+            return rowkey.per_row_key(row["row_key_id"])
+        if scope == "per_component":
+            return rowkey.component_key(row["row_key_id"])
         if scope == "whole_document":
             return rowkey.whole_document_key()
         raise ValueError(f"Cannot build row_key for unknown scope: {scope!r}")
 
     @staticmethod
     async def _load_rows_for_scope(
-        loader: HaraDataLoader,
+        loader,                              # HaraDataLoader | FmeaDataLoader
         scope:  str,
     ) -> Tuple[List[Dict[str, Any]], Optional[Any]]:
         """
         Load the row list for one scope. For `whole_document` we wrap the
-        single row in a list and return the HARA's updated_at as the
+        single row in a list and return the analysis's updated_at as the
         document_updated_at snapshot value.
+
+        Each loader implements only the scope methods relevant to its
+        analysis type. HARA loader exposes hazard/scenario/assessment/
+        safety_goal/whole_document. FMEA loader exposes
+        row/component/whole_document. Calling a missing method for a scope
+        the loader doesn't support raises AttributeError, which surfaces
+        as HTTP 500 — correct, since trying to evaluate a per_hazard
+        question on an FMEA review is a configuration error.
         """
+        # HARA scopes
         if scope == "per_hazard":
             return await loader.load_per_hazard_rows(), None
         if scope == "per_scenario":
@@ -549,9 +694,15 @@ class EvaluatorService:
             return await loader.load_per_risk_assessment_rows(), None
         if scope == "per_safety_goal":
             return await loader.load_per_safety_goal_rows(), None
+        # FMEA scopes (chunk A)
+        if scope == "per_row":
+            return await loader.load_per_row_rows(), None
+        if scope == "per_component":
+            return await loader.load_per_component_rows(), None
+        # Cross-analysis
         if scope == "whole_document":
             row = await loader.load_whole_document_row()
-            return [row], row.get("hara_updated_at")
+            return [row], row.get("hara_updated_at") or row.get("document_updated_at")
         raise ValueError(f"Unknown scope: {scope!r}")
 
     # ── Review lookup helpers ────────────────────────────────────────────────

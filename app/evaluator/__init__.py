@@ -14,7 +14,7 @@ Public entry points:
 """
 
 from app.evaluator import row_key
-from app.evaluator.data_loader import HaraDataLoader, HaraNotFoundError
+from app.evaluator.data_loaders import HaraDataLoader, HaraNotFoundError
 from app.evaluator.prompts import BUILDERS, SYSTEM_PROMPT
 from app.evaluator.service import (
     BulkEvaluationResult,

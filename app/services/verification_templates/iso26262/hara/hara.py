@@ -47,7 +47,7 @@ from app.models.verification_review import (
     TemplateCriterion,
     TemplateQuestion,
 )
-from app.services.verification_templates.iso26262.builtin_criteria import (
+from app.services.verification_templates.iso26262.hara.builtin_criteria import (
     get_builtin_criteria,
 )
 

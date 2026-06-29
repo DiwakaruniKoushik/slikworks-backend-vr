@@ -40,7 +40,12 @@ from app.evaluator.background import (
     run_bulk_eval_job,
     run_regenerate_question_job,
 )
-from app.evaluator.data_loader import HaraDataLoader, HaraNotFoundError
+from app.evaluator.data_loaders import (
+    HaraDataLoader, 
+    HaraNotFoundError,
+    FmeaDataLoader,
+    FmeaNotFoundError,
+)
 from app.evaluator.single_row import evaluate_single_row
 from app.evaluator.staleness import compute_staleness
 from app.llm import get_llm_client, LLMError
@@ -74,18 +79,72 @@ router = APIRouter()
     status_code=status.HTTP_200_OK,
 )
 async def get_template(
-    standard:      str = Query(..., description="e.g. iso26262"),
-    analysis_type: str = Query(..., alias="analysisType", description="e.g. hara"),
+    standard:      str           = Query(..., description="e.g. iso26262"),
+    analysis_type: str           = Query(..., alias="analysisType", description="e.g. hara"),
+    # FMEA's three sub-types (system / hw / sw) have different judgement
+    # criteria per question. The frontend forwards this for FMEA template
+    # requests; HARA omits it entirely (no extra kwargs needed). Optional
+    # at the route layer so HARA's existing GET /templates calls still work.
+    fmea_type:     Optional[str] = Query(None, alias="fmeaType"),
     ctx:           ProjectRoleContext = Depends(require_member),
     db:            AsyncIOMotorDatabase = Depends(get_db),
 ):
-    """Returns the built-in criteria + questions for a (standard, analysis_type) pair."""
-    criteria = VerificationReviewService.get_template_criteria(standard, analysis_type)
+    """
+    Returns the built-in criteria + questions for a (standard, analysis_type) pair.
+
+    For FMEA, the `fmeaType` query param drives which judgement-criteria
+    set is returned (System / HW / SW have different criteria per question).
+    HARA ignores `fmeaType` since its template builder takes no kwargs.
+    """
+    # Build kwargs to forward. We only pass keys whose values are set so
+    # HARA (which doesn't accept fmea_type) doesn't get an unexpected kwarg.
+    kwargs: dict = {}
+    if analysis_type == "fmea":
+        # Default to "system" if the caller didn't supply one — matches the
+        # service-layer default in create(). Both routes need consistent
+        # behaviour for legacy / unspecified FMEAs.
+        kwargs["fmea_type"] = fmea_type or "system"
+
+    criteria = VerificationReviewService.get_template_criteria(
+        standard, analysis_type, **kwargs,
+    )
     return TemplateResponse(
         standard=standard,                  # type: ignore[arg-type]
         analysis_type=analysis_type,        # type: ignore[arg-type]
         criteria=criteria,
     )
+
+
+# ── Project-level list (all reviews regardless of analysis type) ─────────────
+#
+# Order matters: FastAPI matches routes top-down. This static GET "" must be
+# registered BEFORE the parameterised GET "/{review_id}" below — otherwise an
+# empty path segment after the prefix would be greedy-matched as a review_id
+# (which would then 400 on ObjectId parsing). Placing it here keeps the
+# expected behaviour: GET /verification-reviews → list, GET /.../<id> → fetch.
+
+@router.get(
+    "",
+    response_model=List[VerificationReviewResponse],
+    status_code=status.HTTP_200_OK,
+)
+async def list_reviews_for_project(
+    ctx: ProjectRoleContext = Depends(require_member),
+    db:  AsyncIOMotorDatabase = Depends(get_db),
+):
+    """
+    List every verification review in this project, sorted by updatedAt
+    descending (freshest first). Replaces the previous list-page enumeration
+    pattern (list-HARAs + list-FMEAs + per-analysis review lookup).
+
+    No trailing slash on the route — see basePath() note in the frontend
+    API client about Railway's HTTPS→HTTP redirect when trailing slashes
+    are present.
+
+    Read access only — require_member covers admin / editor / reviewer.
+    """
+    service = VerificationReviewService(db)
+    return await service.list_for_project(ctx["project_id"])
 
 
 # ── Lookup by analysis ───────────────────────────────────────────────────────
@@ -518,42 +577,67 @@ async def get_question_results(
     db:           AsyncIOMotorDatabase = Depends(get_db),
 ):
     """
-    Fetch all row results for one question, with staleness + orphan
-    flags computed against the live HARA.
+    Fetch all row results for one question, with staleness + orphan flags
+    computed against the live source analysis.
 
-    For each row we compare its stored snapshot against the current
-    entity state. Any field difference (strict mode rules) flips
-    `stale=true` and populates `staleDiff`. If the entity referenced
-    by the row_key no longer exists in the HARA, `orphaned=true`.
+    For each row we compare its stored snapshot against the current entity
+    state. Any field difference (strict mode rules) flips `stale=true` and
+    populates `staleDiff`. If the entity referenced by the row_key no
+    longer exists in the source analysis, `orphaned=true`.
+
+    Analysis-type-aware: dispatches the right data loader based on the
+    review's `analysis_type`. HARA reviews use HaraDataLoader; FMEA reviews
+    use FmeaDataLoader. Mirrors the dispatch in app/evaluator/service.py.
     """
     result_service = VerificationResultService(db)
     docs = await result_service.get_results_for_question(review_id, question_id)
     if not docs:
         return []
 
-    # We need the review's HARA id to load live entities for comparison.
     review_service = VerificationReviewService(db)
     review = await review_service.get_by_id(review_id)
-    hara_id = (
+
+    analysis_type = (
+        getattr(review, "analysis_type", None)
+        or getattr(review, "analysisType", None)
+    )
+    analysis_id = (
         getattr(review, "analysis_id", None)
         or getattr(review, "analysisId", None)
     )
-    if not hara_id:
+    if not analysis_id or not analysis_type:
         # Defensive — shouldn't happen on a properly-created review
         return [result_service.to_response(d) for d in docs]
 
-    # Single shared loader so the same HARA collections are only hit once
-    # per request, regardless of how many rows we process.
-    loader = HaraDataLoader(db, hara_id)
+    # Dispatch to the right data loader. Same pattern as
+    # app/evaluator/service.py::_get_loader. If a new analysis type
+    # is added, register both here AND there.
+    if analysis_type == "hara":
+        loader = HaraDataLoader(db, analysis_id)
+        not_found_exc = HaraNotFoundError
+    elif analysis_type == "fmea":
+        loader = FmeaDataLoader(db, analysis_id)
+        not_found_exc = FmeaNotFoundError
+    else:
+        # Unknown analysis type — no loader available, fall back to
+        # un-enriched responses so the page renders without staleness/orphan
+        # detection rather than 500-ing.
+        return [result_service.to_response(d) for d in docs]
+
+    # Probe whether the source analysis still exists. Same pattern as before:
+    # if not, every row is orphaned; if yes, per-row staleness check.
     try:
-        await loader.get_hara()
-        hara_exists = True
-    except HaraNotFoundError:
-        hara_exists = False
+        if analysis_type == "hara":
+            await loader.get_hara()
+        else:
+            await loader.get_fmea()
+        analysis_exists = True
+    except not_found_exc:
+        analysis_exists = False
 
     out: List[VerificationResultResponse] = []
     for d in docs:
-        if not hara_exists:
+        if not analysis_exists:
             out.append(result_service.to_response(d, orphaned=True))
             continue
         stale, diff, orphaned = await compute_staleness(loader=loader, row_doc=d)
@@ -739,6 +823,6 @@ async def clear_override(
         review_id=review_id,
         user_email=ctx["email"],
         update_type="override_cleared",
-        metadata={"questionId": question_id, "rowKey": row_key},
+        metadata={"questionId": review_id and review_id, "rowKey": row_key},
     )
     return response

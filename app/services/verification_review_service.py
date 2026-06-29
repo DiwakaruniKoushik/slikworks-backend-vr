@@ -10,6 +10,7 @@ referenced by (standard, analysis_type) when creating a new doc.
 
 Collection: `verification_reviews` in fmea_db.
 Index: unique on (analysis_type, analysis_id) — one shared doc per analysis.
+       project_id (single field) — backs list_for_project.
 
 Concurrency model:
 - One shared doc per HARA. Multiple reviewers update the same doc.
@@ -41,7 +42,7 @@ COLLECTION = "verification_reviews"
 # FMEDA, etc.), extend this map with their collection names.
 ANALYSIS_COLLECTIONS = {
     "hara": "hara_studies",
-    # "fmea":  "analyses",      # future
+    "fmea":  "analyses",
     # "fmeda": "analyses",      # future
     # "stpa":  "stpa_studies",  # future
 }
@@ -66,16 +67,29 @@ class VerificationReviewService:
     # ── Template fetching ─────────────────────────────────────────────────────
 
     @staticmethod
-    def get_template_criteria(standard: str, analysis_type: str) -> List[TemplateCriterion]:
+    def get_template_criteria(
+        standard: str,
+        analysis_type: str,
+        **kwargs,
+    ) -> List[TemplateCriterion]:
         """
         Returns the built-in template criteria for the given standard + analysis.
-        Raises HTTPException 404 if the combination isn't registered.
+
+        `**kwargs` is forwarded into the template builder. For FMEA, the route
+        layer must pass `fmea_type="system" | "hw" | "sw"` — FMEA's three
+        sub-types have different judgement criteria per question.
+
+        Raises HTTPException 404 if the (standard, analysis_type) combination
+        isn't registered.
+        Raises HTTPException 400 if the template builder rejects the kwargs
+        (e.g. invalid fmea_type value).
         """
         try:
-            return get_template(standard, analysis_type)
+            return get_template(standard, analysis_type, **kwargs)
         except TemplateNotFoundError as e:
             raise HTTPException(status_code=404, detail=str(e))
-
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
     # ── Internal helpers ──────────────────────────────────────────────────────
 
     @staticmethod
@@ -131,25 +145,75 @@ class VerificationReviewService:
             raise HTTPException(status_code=404, detail="Verification review not found")
         return doc
 
-    async def _build_default_name(self, analysis_type: str, analysis_id: str) -> str:
+    async def _fetch_analysis_doc(
+        self,
+        analysis_type: str,
+        analysis_id: str,
+        projection: dict,
+    ) -> Optional[dict]:
         """
-        Build the default verification review name from the underlying analysis.
-        For HARA: "HARA Verification - {haraName}".
-        Falls back to "<ANALYSIS_TYPE> Verification" if the analysis can't be found.
+        Fetch the source analysis document with the requested projection.
+
+        Returns None if the analysis isn't registered in ANALYSIS_COLLECTIONS,
+        if the id is invalid, or if no doc exists. Callers must handle the
+        None case (typically by falling back to a default).
+
+        Centralised here so `_build_default_name` and `_build_template_kwargs`
+        share one DB read per `create()` call rather than each doing their own.
         """
         collection_name = ANALYSIS_COLLECTIONS.get(analysis_type)
-        if collection_name:
-            try:
-                doc = await self.db[collection_name].find_one(
-                    {"_id": ObjectId(analysis_id)},
-                    {"name": 1},
-                )
-            except Exception:
-                doc = None
+        if not collection_name:
+            return None
+        try:
+            return await self.db[collection_name].find_one(
+                {"_id": ObjectId(analysis_id)},
+                projection,
+            )
+        except Exception:
+            return None
 
-            if doc and doc.get("name"):
-                return f"{analysis_type.upper()} Verification - {doc['name']}"
+    async def _build_template_kwargs(
+        self,
+        analysis_type: str,
+        analysis_doc: Optional[dict],
+    ) -> dict:
+        """
+        Build the per-analysis kwargs to forward into get_template().
 
+        For FMEA: reads fmeaType from the analysis doc. If missing (legacy
+        FMEAs from before the field existed, or any other quirk), defaults
+        to "system" — matches the FMEA backend's own read-side default in
+        `_to_analysis_out`. The migration script eventually backfills this,
+        but the safety net here means we don't fail review-create on a
+        legacy doc.
+
+        For HARA: no kwargs needed; returns empty dict.
+
+        For unknown analysis types: empty dict (the template builder will
+        get nothing extra and will succeed if it doesn't require kwargs,
+        or raise if it does).
+        """
+        if analysis_type == "fmea":
+            fmea_type = (analysis_doc or {}).get("fmeaType") or "system"
+            return {"fmea_type": fmea_type}
+        return {}
+
+    async def _build_default_name(
+        self,
+        analysis_type: str,
+        analysis_doc: Optional[dict],
+    ) -> str:
+        """
+        Build the default verification review name from the already-fetched
+        analysis document. Falls back to "<ANALYSIS_TYPE> Verification" if
+        the analysis can't be found or has no name.
+
+        Signature changed in chunk 2: now takes the pre-fetched analysis doc
+        rather than fetching it itself, so `create()` can share one DB read
+        with `_build_template_kwargs`.
+        """
+        if analysis_doc and analysis_doc.get("name"):
+            return f"{analysis_type.upper()} Verification - {analysis_doc['name']}"
         return f"{analysis_type.upper()} Verification"
 
     # ── Public API ────────────────────────────────────────────────────────────
@@ -171,6 +235,39 @@ class VerificationReviewService:
     async def get_by_id(self, review_id: str) -> VerificationReviewResponse:
         doc = await self._get_raw_or_404(review_id)
         return self._to_response(doc)
+
+    async def list_for_project(
+        self,
+        project_id: str,
+    ) -> List[VerificationReviewResponse]:
+        """
+        Return every verification review in a project, regardless of which
+        analysis type it covers.
+
+        Sorted by updated_at descending (freshest-touched first), matching
+        the frontend list-page sort. Pagination not implemented — current
+        scale (tens of reviews per project at most) doesn't warrant it; the
+        backing index (`by_project` on project_id) keeps the find cheap.
+
+        Replaces the previous frontend pattern of enumerating HARAs + FMEAs
+        and calling get_by_analysis per analysis. One DB query instead of
+        N+M HTTP round trips from the client.
+
+        Notes:
+        - Reads ALL reviews regardless of analysis_type. The frontend can
+          filter or group as needed.
+        - Each doc passes through `_to_response`, so the same defensive
+          backfills applied by get_by_id / get_by_analysis are applied here.
+          Older reviews missing `name` / per-question `scope` / etc. surface
+          with the same defaults the single-fetch routes use.
+        """
+        cursor = (
+            self.col
+                .find({"project_id": project_id})
+                .sort("updated_at", -1)
+        )
+        docs = await cursor.to_list(length=None)
+        return [self._to_response(d) for d in docs]
 
     async def create(
         self,
@@ -199,12 +296,30 @@ class VerificationReviewService:
         if existing:
             return self._to_response(existing)
 
+        # One DB read to source both the default name and any per-analysis
+        # template kwargs (e.g. fmeaType for FMEA). The projection asks for
+        # `name` (used by _build_default_name for all analyses) and
+        # `fmeaType` (consumed by _build_template_kwargs for FMEA; harmless
+        # if absent for other analyses).
+        analysis_doc = await self._fetch_analysis_doc(
+            analysis_type,
+            analysis_id,
+            projection={"name": 1, "fmeaType": 1},
+        )
+
+        template_kwargs = await self._build_template_kwargs(analysis_type, analysis_doc)
+
         try:
-            template = get_template(standard, analysis_type)
+            template = get_template(standard, analysis_type, **template_kwargs)
         except TemplateNotFoundError as e:
             raise HTTPException(status_code=404, detail=str(e))
+        except ValueError as e:
+            # FMEA template raises ValueError on invalid fmea_type. With the
+            # safety-net default in _build_template_kwargs this shouldn't
+            # happen, but surface it as a 400 if it does so the caller knows.
+            raise HTTPException(status_code=400, detail=str(e))
 
-        default_name = await self._build_default_name(analysis_type, analysis_id)
+        default_name = await self._build_default_name(analysis_type, analysis_doc)
 
         now = datetime.utcnow()
 

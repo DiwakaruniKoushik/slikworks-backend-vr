@@ -7,15 +7,24 @@ A row key uniquely identifies what entity a verification result refers to.
 Format is `<entity_type>:<id>` (or just `whole_document` for the unscoped
 case).
 
-Examples:
+HARA examples:
     hazard:H001
     scenario:OS1
     assessment:H001:OS1                  (hazard_id:operating_scenario_id)
     safety_goal:SG-002
+
+FMEA examples (chunk A):
+    detection_control:<uuid>             (per_row scope)
+    component:<uuid>                     (per_component scope)
+
+Cross-analysis:
     whole_document
 
-We use human-readable IDs (H001, OS1, SG-002) rather than Mongo ObjectIds
-so row keys are stable across renames and readable in logs / deep links.
+We use human-readable IDs for HARA (H001, OS1, SG-002) for readability in
+logs and deep links. FMEA uses UUIDs because the form-sheet generator
+assigns uuid.uuid4() to every entity (see fmea-backend
+form_sheet_generator.py). UUIDs contain hyphens but never colons, so
+`split(":")` parsing remains unambiguous.
 
 Why this matters:
     - `hara_risk_assessments.scenario_id` is a Mongo ObjectId.
@@ -23,6 +32,11 @@ Why this matters:
     - `hara_operating_scenarios.operating_scenario_id` is "OS1".
 The data loader resolves the ObjectId to the human-readable
 operating_scenario_id before building the row key.
+
+For FMEA, the form-sheet generator's UUID assignment guarantees global
+uniqueness within an FMEA — DC IDs and component IDs never collide, so
+the simple `<type>:<uuid>` form suffices for both per_row and
+per_component scopes (no compound keys needed).
 """
 
 from __future__ import annotations
@@ -51,6 +65,26 @@ def safety_goal_key(safety_goal_id: str) -> str:
     return f"safety_goal:{safety_goal_id}"
 
 
+def per_row_key(detection_control_id: str) -> str:
+    """
+    FMEA per_row scope — one row per detection control in the form sheet.
+
+    `detection_control_id` is a UUID assigned by the FMEA backend's
+    form-sheet generator. Globally unique within an FMEA.
+    """
+    return f"detection_control:{detection_control_id}"
+
+
+def component_key(component_id: str) -> str:
+    """
+    FMEA per_component scope — one row per architecture component.
+
+    `component_id` is the UUID from `architecture.components[].id` — the
+    same UUID the form sheet references as `componentId`.
+    """
+    return f"component:{component_id}"
+
+
 def whole_document_key() -> str:
     return WHOLE_DOCUMENT_KEY
 
@@ -64,6 +98,8 @@ Parsed shape:
     ("scenario", "OS1")
     ("assessment", "H001", "OS1")
     ("safety_goal", "SG-002")
+    ("detection_control", "<uuid>")
+    ("component", "<uuid>")
     ("whole_document",)
 """
 
@@ -101,6 +137,20 @@ def parse(row_key: str) -> ParsedRowKey:
         if len(parts) != 2:
             raise ValueError(f"safety_goal key must be 'safety_goal:<id>', got {row_key!r}")
         return ("safety_goal", parts[1])
+
+    if entity_type == "detection_control":
+        if len(parts) != 2:
+            raise ValueError(
+                f"detection_control key must be 'detection_control:<uuid>', got {row_key!r}"
+            )
+        return ("detection_control", parts[1])
+
+    if entity_type == "component":
+        if len(parts) != 2:
+            raise ValueError(
+                f"component key must be 'component:<uuid>', got {row_key!r}"
+            )
+        return ("component", parts[1])
 
     raise ValueError(f"Unknown entity_type in row_key: {row_key!r}")
 
