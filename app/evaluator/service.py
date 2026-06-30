@@ -29,8 +29,12 @@ Analysis dispatch
 -----------------
 Data loader + prompt builder selection both key off `review.analysis_type`.
 At chunk 3b the only registered analysis_type is "hara"; chunk 3c adds the
-FMEA branch in `_get_loader` and chunk 3d registers the FMEA prompt
-builders. Unknown analysis types raise HTTP 500.
+FMEA branch in `get_loader_for_analysis` and chunk 3d registers the FMEA
+prompt builders. Unknown analysis types raise HTTP 500.
+
+`get_loader_for_analysis` is public (no leading underscore) because the
+Option-C backfill script imports it directly — see
+scripts/backfill_staleness_flags.py.
 
 Deterministic-only scopes
 -------------------------
@@ -46,6 +50,14 @@ through to the LLM path with builder=None, that's a configuration error
 (question is neither in the deterministic registry nor has an LLM
 builder) and we log + count as failure rather than crashing the whole
 evaluation.
+
+Persisted staleness (Option C)
+------------------------------
+Both upsert paths (deterministic + LLM) write `analysis_type` and
+`analysis_id` so the bulk staleness-recompute path can find all results
+for an analysis in a single indexed query. Without these denormalized
+pointers, recompute would need to join via review_id → review collection,
+which doesn't scale.
 """
 
 from __future__ import annotations
@@ -62,7 +74,7 @@ from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from app.evaluator import row_key as rowkey
 from app.evaluator.data_loaders import (
-    HaraDataLoader, 
+    HaraDataLoader,
     HaraNotFoundError,
     FmeaDataLoader,
     FmeaNotFoundError,
@@ -81,7 +93,7 @@ log = logging.getLogger(__name__)
 
 # ── Data loader dispatch ─────────────────────────────────────────────────────
 
-def _get_loader(
+def get_loader_for_analysis(
     analysis_type: str,
     db: AsyncIOMotorDatabase,
     analysis_id: str,
@@ -98,9 +110,9 @@ def _get_loader(
     per-entity scopes. HARA exposes all five HARA scopes;
     FMEA exposes whole_document, per_row, per_component.
 
-    Raises ValueError for unknown analysis types. Callers should catch
-    and convert to HTTP 500 — an unknown analysis_type on a stored
-    review doc is a configuration error, not a user error.
+    Public (no leading underscore) so the Option-C backfill script can
+    import this dispatch helper directly. Raises ValueError for unknown
+    analysis types — callers convert to HTTP 500.
     """
     if analysis_type == "hara":
         return HaraDataLoader(db, analysis_id)
@@ -109,6 +121,7 @@ def _get_loader(
     raise ValueError(
         f"No data loader registered for analysis_type={analysis_type!r}"
     )
+
 
 # ── Configuration ─────────────────────────────────────────────────────────────
 
@@ -215,8 +228,8 @@ class EvaluatorService:
                 skipped_reason="manual_only",
             )
 
-        # Analysis-type-aware dispatch (chunk 3b). Both the prompt builder
-        # and the data loader are picked based on review.analysis_type.
+        # Analysis-type-aware dispatch. Both the prompt builder and the
+        # data loader are picked based on review.analysis_type.
         analysis_type = review.get("analysis_type")
         if not analysis_type:
             raise HTTPException(
@@ -252,7 +265,7 @@ class EvaluatorService:
             )
 
         try:
-            loader = _get_loader(analysis_type, self.db, analysis_id)
+            loader = get_loader_for_analysis(analysis_type, self.db, analysis_id)
         except ValueError as e:
             raise HTTPException(status_code=500, detail=str(e))
 
@@ -304,6 +317,8 @@ class EvaluatorService:
                 evaluated_by_label=evaluated_by_label,
                 job_id=job_id,
                 judgement_criteria=judgement_criteria,
+                analysis_type=analysis_type,
+                analysis_id=analysis_id,
             )
             for row in rows
         ]
@@ -339,14 +354,6 @@ class EvaluatorService:
         every row is also evaluated in parallel, capped by
         EVAL_MAX_CONCURRENCY (default 10). Peak in-flight LLM calls is
         the product: 3 × 10 = 30 by default.
-
-        Why a question-level semaphore?
-        - Without it, all 16 questions would fire simultaneously and
-          briefly attempt to open ~160 LLM calls before the row-level
-          semaphore throttles them. With it, we have a smooth pipeline
-          where one question finishes and the next starts.
-        - Also keeps server memory bounded — the loaded-rows-per-scope
-          payload for whole_document is sizable.
 
         Progress tracking
         -----------------
@@ -472,6 +479,8 @@ class EvaluatorService:
         evaluated_by_label:  str,
         job_id:              Optional[str],
         judgement_criteria:  Optional[List[str]] = None,
+        analysis_type:       Optional[str] = None,
+        analysis_id:         Optional[str] = None,
     ) -> bool:
         """
         Evaluate one row. Returns True on success, False on failure.
@@ -490,16 +499,15 @@ class EvaluatorService:
             # ── Deterministic fast path ─────────────────────────────────────
             # Some questions are pure table or presence checks rather than
             # LLM judgments. Compute the verdict in Python and skip the
-            # LLM entirely. Saves output tokens (Stage 4's binding
-            # constraint), eliminates LLM hallucination on numeric/lookup
-            # comparisons, faster (no round-trip), auditable (rationale
-            # cites the exact rule applied).
+            # LLM entirely. Saves output tokens, eliminates LLM hallucination
+            # on numeric/lookup comparisons, faster (no round-trip), auditable
+            # (rationale cites the exact rule applied).
             #
             # HARA deterministic questions: C-3.1, C-4.1, C-4.3
             #     — ISO 26262-3 Table 4 ASIL consistency and presence checks
             # FMEA deterministic questions: F-1.2, F-2.1, F-2.4, F-3.3, F-3.5
             #     — RPN/action_priority, per-component failure modes,
-            #       rationale presence (chunk B)
+            #       rationale presence
             #
             # We try HARA first, then FMEA. Question-ID prefixes (C-* vs F-*)
             # are disjoint so the two checks never both match.
@@ -510,8 +518,7 @@ class EvaluatorService:
             if deterministic is not None:
                 verdict, rationale, refs = deterministic
                 # Identify the source so the UI can show which rule fired.
-                # Caller can also use this to distinguish deterministic vs
-                # LLM-judged rows for audit reporting.
+                # Audit reports use this to separate deterministic vs LLM-judged rows.
                 if question_id.startswith("F-"):
                     evaluator_label = "deterministic:fmea-builtin"
                 else:
@@ -527,12 +534,21 @@ class EvaluatorService:
                         rationale=rationale,
                         references=refs,
                         snapshot=row.get("snapshot", {}) or {},
+                        # No deterministic FMEA/HARA question is whole_document scope,
+                        # so document_updated_at and content_hash are always None here.
                         document_updated_at=None,
                         content_hash=None,
+                        # Audit label identifies the deterministic rule that fired,
+                        # NOT the LLM model (no LLM was called on this path).
                         evaluated_by=evaluator_label,
+                        # No LLM call = zero tokens, zero latency.
                         tokens_in=0,
                         tokens_out=0,
                         latency_ms=0,
+                        # Option C: denormalized pointers so recompute_for_analysis
+                        # can find this doc via the (analysis_type, analysis_id) index.
+                        analysis_type=analysis_type,
+                        analysis_id=analysis_id,
                     )
                     return True
                 except Exception:
@@ -625,6 +641,9 @@ class EvaluatorService:
                     tokens_in=response.tokens_in,
                     tokens_out=response.tokens_out,
                     latency_ms=response.latency_ms,
+                    # Option C: denormalized pointers (same as deterministic path)
+                    analysis_type=analysis_type,
+                    analysis_id=analysis_id,
                 )
                 return True
 
@@ -658,7 +677,7 @@ class EvaluatorService:
             return rowkey.assessment_key(row["row_key_id_a"], row["row_key_id_b"])
         if scope == "per_safety_goal":
             return rowkey.safety_goal_key(row["row_key_id"])
-        # FMEA scopes (chunk A)
+        # FMEA scopes
         if scope == "per_row":
             return rowkey.per_row_key(row["row_key_id"])
         if scope == "per_component":
@@ -694,7 +713,7 @@ class EvaluatorService:
             return await loader.load_per_risk_assessment_rows(), None
         if scope == "per_safety_goal":
             return await loader.load_per_safety_goal_rows(), None
-        # FMEA scopes (chunk A)
+        # FMEA scopes
         if scope == "per_row":
             return await loader.load_per_row_rows(), None
         if scope == "per_component":

@@ -24,6 +24,18 @@ succeeded; the helper swallows errors and logs them).
 For background jobs (start, regenerate_question), the routes only fire the
 "started" webhook; the worker is responsible for firing the
 "job_progress" webhook when the job completes/fails.
+
+Option C update — staleness on read
+-----------------------------------
+`get_question_results` no longer instantiates a data loader, no longer
+probes for analysis existence, and no longer calls `compute_staleness` on
+each row. Staleness flags (`stale`, `orphaned`, `stale_diff`) are now
+persisted on the result document and read directly via `to_response`.
+The route becomes a thin pass-through: fetch + project.
+
+Background recompute is triggered when the source analysis changes (see
+Session 2's FMEA→VR webhook). Until that's wired, flags can be refreshed
+on demand via the backfill script (`scripts/backfill_staleness_flags.py`).
 """
 
 from typing import List, Optional
@@ -40,14 +52,7 @@ from app.evaluator.background import (
     run_bulk_eval_job,
     run_regenerate_question_job,
 )
-from app.evaluator.data_loaders import (
-    HaraDataLoader, 
-    HaraNotFoundError,
-    FmeaDataLoader,
-    FmeaNotFoundError,
-)
 from app.evaluator.single_row import evaluate_single_row
-from app.evaluator.staleness import compute_staleness
 from app.llm import get_llm_client, LLMError
 from app.models.verification_result import (
     ReviewerOverrideRequest,
@@ -577,77 +582,23 @@ async def get_question_results(
     db:           AsyncIOMotorDatabase = Depends(get_db),
 ):
     """
-    Fetch all row results for one question, with staleness + orphan flags
-    computed against the live source analysis.
+    Fetch all row results for one question.
 
-    For each row we compare its stored snapshot against the current entity
-    state. Any field difference (strict mode rules) flips `stale=true` and
-    populates `staleDiff`. If the entity referenced by the row_key no
-    longer exists in the source analysis, `orphaned=true`.
+    Option C: staleness flags (`stale`, `orphaned`, `stale_diff`) are
+    persisted on each result document — they were set to zero at write
+    time and are kept current by `recompute_for_analysis` whenever the
+    source FMEA/HARA changes (Session 2 wires the webhook).
 
-    Analysis-type-aware: dispatches the right data loader based on the
-    review's `analysis_type`. HARA reviews use HaraDataLoader; FMEA reviews
-    use FmeaDataLoader. Mirrors the dispatch in app/evaluator/service.py.
+    This route is now a thin projection: read docs, project to response.
+    No loader instantiation, no analysis-exists probe, no per-row staleness
+    compute. The previous version ran ~800K row-projection ops per detail
+    page load at 400-row FMEA scale; this version does ~2000 dict ops.
     """
     result_service = VerificationResultService(db)
     docs = await result_service.get_results_for_question(review_id, question_id)
     if not docs:
         return []
-
-    review_service = VerificationReviewService(db)
-    review = await review_service.get_by_id(review_id)
-
-    analysis_type = (
-        getattr(review, "analysis_type", None)
-        or getattr(review, "analysisType", None)
-    )
-    analysis_id = (
-        getattr(review, "analysis_id", None)
-        or getattr(review, "analysisId", None)
-    )
-    if not analysis_id or not analysis_type:
-        # Defensive — shouldn't happen on a properly-created review
-        return [result_service.to_response(d) for d in docs]
-
-    # Dispatch to the right data loader. Same pattern as
-    # app/evaluator/service.py::_get_loader. If a new analysis type
-    # is added, register both here AND there.
-    if analysis_type == "hara":
-        loader = HaraDataLoader(db, analysis_id)
-        not_found_exc = HaraNotFoundError
-    elif analysis_type == "fmea":
-        loader = FmeaDataLoader(db, analysis_id)
-        not_found_exc = FmeaNotFoundError
-    else:
-        # Unknown analysis type — no loader available, fall back to
-        # un-enriched responses so the page renders without staleness/orphan
-        # detection rather than 500-ing.
-        return [result_service.to_response(d) for d in docs]
-
-    # Probe whether the source analysis still exists. Same pattern as before:
-    # if not, every row is orphaned; if yes, per-row staleness check.
-    try:
-        if analysis_type == "hara":
-            await loader.get_hara()
-        else:
-            await loader.get_fmea()
-        analysis_exists = True
-    except not_found_exc:
-        analysis_exists = False
-
-    out: List[VerificationResultResponse] = []
-    for d in docs:
-        if not analysis_exists:
-            out.append(result_service.to_response(d, orphaned=True))
-            continue
-        stale, diff, orphaned = await compute_staleness(loader=loader, row_doc=d)
-        out.append(result_service.to_response(
-            d,
-            stale=stale,
-            stale_diff=diff,
-            orphaned=orphaned,
-        ))
-    return out
+    return [result_service.to_response(d) for d in docs]
 
 
 # ── Regenerate one question (background job) ─────────────────────────────────
@@ -823,6 +774,6 @@ async def clear_override(
         review_id=review_id,
         user_email=ctx["email"],
         update_type="override_cleared",
-        metadata={"questionId": review_id and review_id, "rowKey": row_key},
+        metadata={"questionId": question_id, "rowKey": row_key},
     )
     return response

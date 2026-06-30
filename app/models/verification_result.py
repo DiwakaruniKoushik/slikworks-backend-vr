@@ -10,6 +10,30 @@ for one question of one verification review.
 
 Storage shape: snake_case in MongoDB, camelCase on the wire (matches
 existing verification_review.py conventions).
+
+Option C update
+---------------
+Staleness flags are now PERSISTED on the document rather than computed on
+GET. Three new fields land in `VerificationResultBase` (so both InDB and
+Response shapes carry them):
+
+    - stale       : bool
+    - orphaned    : bool
+    - stale_diff  : list[StaleFieldDiff]
+
+Plus two denormalized analysis pointers — written at upsert time, used by
+the bulk staleness-recompute method (`recompute_for_analysis`) to find
+all results referencing a given analysis without joining through the
+review collection:
+
+    - analysis_type : Optional[str]   ("hara" | "fmea")
+    - analysis_id   : Optional[str]   (the analysis's ObjectId as str)
+
+Legacy documents written before Option C have these fields missing.
+Pydantic's defaults handle absent fields gracefully (`stale=False`,
+`orphaned=False`, `stale_diff=[]`, `analysis_type=None`, `analysis_id=None`).
+The Session-1 backfill script (`scripts/backfill_staleness_flags.py`)
+populates them across all existing results.
 """
 
 from __future__ import annotations
@@ -60,16 +84,12 @@ EntityType = Literal[
     "safety_goal",
     "vehicle_info",
     # FMEA entity types — emitted by FMEA verification result references.
-    # Even though FMEA currently uses whole_document scope only, the LLM's
-    # verdicts cite specific form-sheet entities (component, failure mode,
-    # effect, cause, detection control) via the references[] array. Mirror
-    # of the EntityType union in frontend types/verificationReview.ts (chunk 4a).
     "component",
     "failure_mode",
     "effect",
     "cause",
     "detection_control",
-    # Cross-analysis — both HARA and FMEA use whole_document for review-level scopes
+    # Cross-analysis
     "whole_document",
 ]
 
@@ -77,10 +97,6 @@ EntityType = Literal[
 # ── Reference (an entity the LLM cited in its rationale) ─────────────────────
 
 class EntityReference(BaseModel):
-    """
-    Points at a HARA entity the LLM cited in its rationale. Used by the UI
-    to render deep links into HARA at the relevant tab + row.
-    """
     entity_type: EntityType = Field(..., alias="entityType", serialization_alias="entityType")
     entity_id:   str        = Field(..., alias="entityId",   serialization_alias="entityId")
 
@@ -98,7 +114,7 @@ class ReviewerOverride(BaseModel):
     model_config = ConfigDict(populate_by_name=True, serialize_by_alias=True)
 
 
-# ── Stale diff (computed on GET, not persisted) ──────────────────────────────
+# ── Stale diff (now persisted, not computed on GET) ──────────────────────────
 
 class StaleFieldDiff(BaseModel):
     """One changed field between the stored snapshot and the live entity."""
@@ -116,9 +132,6 @@ class VerificationResultBase(BaseModel):
     review_id:    str                = Field(..., alias="reviewId",    serialization_alias="reviewId")
     criterion_id: str                = Field(..., alias="criterionId", serialization_alias="criterionId")
     question_id:  str                = Field(..., alias="questionId",  serialization_alias="questionId")
-    # Row key uniquely identifies what entity this row refers to.
-    # Format examples: "hazard:H001", "scenario:OS1", "assessment:H001:OS1",
-    # "safety_goal:SG-002", "whole_document".
     row_key:      str                = Field(..., alias="rowKey",      serialization_alias="rowKey")
 
     # LLM verdict
@@ -126,14 +139,11 @@ class VerificationResultBase(BaseModel):
     rationale:  str
     references: List[EntityReference] = Field(default_factory=list)
 
-    # Snapshot — frozen entity fields at eval time, for staleness diff on GET.
-    # Empty for whole_document scope (snapshots the HARA's updated_at instead;
-    # stored in a separate top-level field).
+    # Snapshot — frozen entity fields at eval time, used as the basis for
+    # staleness recomputation.
     snapshot: Dict[str, Any] = Field(default_factory=dict)
 
-    # For whole_document scope only: the HARA's updated_at at eval time.
-    # Used to detect staleness for whole-document verdicts that have no
-    # specific entity to snapshot.
+    # For whole_document scope only.
     document_updated_at: Optional[datetime] = Field(
         None, alias="documentUpdatedAt", serialization_alias="documentUpdatedAt",
     )
@@ -148,6 +158,29 @@ class VerificationResultBase(BaseModel):
     # Reviewer override — None when the LLM verdict stands
     reviewer_override: Optional[ReviewerOverride] = Field(
         None, alias="reviewerOverride", serialization_alias="reviewerOverride",
+    )
+
+    # ── Option C: persisted staleness flags ──────────────────────────────────
+    # Written at upsert time (always False / empty: the snapshot just matched
+    # the live entity by construction). Recomputed on FMEA/HARA changes by
+    # `recompute_for_analysis` in VerificationResultService. Legacy docs
+    # written before Option C have these missing — Pydantic defaults handle
+    # that until the backfill runs.
+    stale:      bool = False
+    orphaned:   bool = False
+    stale_diff: List[StaleFieldDiff] = Field(
+        default_factory=list, alias="staleDiff", serialization_alias="staleDiff",
+    )
+
+    # ── Option C: denormalized analysis pointers ─────────────────────────────
+    # Allows the bulk recompute query to find all results for an analysis in
+    # one indexed query, instead of joining through the review collection.
+    # Written at upsert time. Backfilled for legacy docs.
+    analysis_type: Optional[str] = Field(
+        None, alias="analysisType", serialization_alias="analysisType",
+    )
+    analysis_id:   Optional[str] = Field(
+        None, alias="analysisId",   serialization_alias="analysisId",
     )
 
     model_config = ConfigDict(populate_by_name=True, serialize_by_alias=True)
@@ -170,18 +203,15 @@ class VerificationResultInDB(VerificationResultBase):
 
 
 class VerificationResultResponse(VerificationResultBase):
-    """API response shape — `id` always present, plus computed fields."""
+    """API response shape — `id` always present, plus effective_verdict."""
     id: str
 
-    # Computed on GET, not persisted:
-    #   stale       — True if the stored snapshot differs from the live entity
-    #   stale_diff  — list of changed fields (empty if not stale)
-    #   orphaned    — True if the entity referenced by row_key no longer exists
-    #   effective_verdict — reviewer_override.verdict if present, else verdict
-    stale:             bool                  = False
-    stale_diff:        List[StaleFieldDiff]  = Field(default_factory=list, alias="staleDiff", serialization_alias="staleDiff")
-    orphaned:          bool                  = False
-    effective_verdict: Verdict               = Field(..., alias="effectiveVerdict", serialization_alias="effectiveVerdict")
+    # Only computed-on-read field that remains: effective_verdict picks
+    # reviewer_override.verdict if present, else verdict. The rest
+    # (stale / orphaned / stale_diff) are now inherited from the base.
+    effective_verdict: Verdict = Field(
+        ..., alias="effectiveVerdict", serialization_alias="effectiveVerdict",
+    )
 
     model_config = ConfigDict(populate_by_name=True, serialize_by_alias=True)
 
@@ -199,10 +229,7 @@ class ReviewerOverrideRequest(BaseModel):
 # ── Aggregate (computed, used by question-level UI) ──────────────────────────
 
 class QuestionAggregate(BaseModel):
-    """
-    Aggregated stats for one question across all its row results.
-    Computed on read, never persisted.
-    """
+    """Aggregated stats for one question across all its row results."""
     question_id: str       = Field(..., alias="questionId",       serialization_alias="questionId")
     total_rows:  int       = Field(0,   alias="totalRows",        serialization_alias="totalRows")
     pass_count:  int       = Field(0,   alias="passCount",        serialization_alias="passCount")
@@ -211,11 +238,6 @@ class QuestionAggregate(BaseModel):
     na_count:    int       = Field(0,   alias="naCount",          serialization_alias="naCount")
     stale_count: int       = Field(0,   alias="staleCount",       serialization_alias="staleCount")
     orphaned_count: int    = Field(0,   alias="orphanedCount",    serialization_alias="orphanedCount")
-    # The aggregate verdict for the question, derived from effective_verdicts:
-    #   any fail → "fail"
-    #   any conditionally_pass and no fail → "conditionally_pass"
-    #   all pass or n/a → "pass"
-    #   no rows → "pending"
     aggregate_verdict: Literal["pass", "fail", "conditionally_pass", "pending"] = Field(
         ..., alias="aggregateVerdict", serialization_alias="aggregateVerdict",
     )
