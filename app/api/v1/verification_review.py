@@ -40,6 +40,7 @@ on demand via the backfill script (`scripts/backfill_staleness_flags.py`).
 
 from typing import List, Optional
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response, status
+from fastapi.responses import PlainTextResponse
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from app.deps import (
@@ -52,6 +53,7 @@ from app.evaluator.background import (
     run_bulk_eval_job,
     run_regenerate_question_job,
 )
+from app.evaluator.cost_report import build_cost_report
 from app.evaluator.single_row import evaluate_single_row
 from app.llm import get_llm_client, LLMError
 from app.models.verification_result import (
@@ -777,3 +779,29 @@ async def clear_override(
         metadata={"questionId": question_id, "rowKey": row_key},
     )
     return response
+
+
+# ── Cost report (manual trigger) ─────────────────────────────────────────────
+
+@router.get(
+    "/{review_id}/cost-report",
+    response_class=PlainTextResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Get formatted cost report for a review",
+)
+async def get_cost_report(
+    review_id: str,
+    ctx: ProjectRoleContext = Depends(require_member),
+    db:  AsyncIOMotorDatabase = Depends(get_db),
+) -> str:
+    """
+    Returns the full ASCII cost report for a review as plain text.
+    Callable at any time — reads persisted token_stats + per-verdict
+    docs; no LLM calls made here.
+
+    Read access only — require_member covers admin / editor / reviewer.
+
+    Example:
+        curl https://.../projects/<pid>/verification-reviews/<rid>/cost-report
+    """
+    return await build_cost_report(db, review_id)

@@ -3,20 +3,23 @@
 """
 JSON Schema for the LLM's verdict response.
 
-Passed to `LLMClient.complete(response_schema=VERDICT_SCHEMA)`. The
-concrete client (Anthropic tool_use, OpenAI json_schema) enforces this
-shape so the response is always valid JSON matching the schema.
+Passed to `LLMClient.complete(response_schema=...)`. The concrete client
+(Anthropic tool_use, OpenAI json_schema) enforces this shape so the response
+is always valid JSON matching the schema.
 
-Two shapes exist:
-  - VERDICT_SCHEMA        (single verdict — one row per LLM call)
-  - BATCH_VERDICT_SCHEMA  (array of verdicts — N rows per LLM call, used
-                           by the batched per_row evaluator to amortize
-                           fixed prompt overhead across many rows)
+Three shapes exist:
+  - VERDICT_SCHEMA                — single verdict (one row, one question)
+  - BATCH_VERDICT_SCHEMA          — array of verdicts (N rows, one question)
+                                    Stage 2 row-batching. Currently parked.
+  - MULTI_QUESTION_VERDICT_SCHEMA — array of verdicts (one row, N questions)
+                                    Stage 3 question-batching. Amortizes the
+                                    row context across multiple questions.
 
-Both share the same underlying single-verdict shape. The batch schema
-wraps it in an array under `verdicts` and adds a `row_id` field to each
-element so the evaluator can match verdicts back to their input rows
-regardless of order.
+All three share the same underlying single-verdict shape (verdict enum,
+rationale, references). The batch schemas wrap it in an array and add an
+identifier field so the evaluator can match verdicts back to their input:
+  - BATCH_VERDICT_SCHEMA          identifies each verdict by row_id
+  - MULTI_QUESTION_VERDICT_SCHEMA identifies each verdict by question_id
 """
 
 from __future__ import annotations
@@ -37,10 +40,10 @@ from typing import Any, Dict
 _RATIONALE_MAX_CHARS = 400
 
 
-# ── Reference item schema (shared by single + batch) ─────────────────────────
+# ── Reference item schema (shared by single + batch + multi-question) ────────
 #
-# Extracted to a constant so the single-verdict and batch-verdict schemas
-# can never drift on the reference shape.
+# Extracted to a constant so the three schemas can never drift on the
+# reference shape.
 
 _REFERENCE_ITEM_SCHEMA: Dict[str, Any] = {
     "type": "object",
@@ -125,7 +128,7 @@ VERDICT_SCHEMA: Dict[str, Any] = {
 }
 
 
-# ── The batched-verdict schema (Stage 2) ─────────────────────────────────────
+# ── The batched-verdict schema (Stage 2 row-batching, currently parked) ──────
 #
 # Response shape when the evaluator sends N rows in one LLM call and asks
 # for N verdicts back. Each verdict must carry a `row_id` field matching
@@ -197,6 +200,86 @@ BATCH_VERDICT_SCHEMA: Dict[str, Any] = {
 }
 
 
+# ── The multi-question schema (Stage 3 question-batching) ────────────────────
+#
+# Response shape when the evaluator sends ONE row with N per_row questions
+# in a single LLM call and asks for N verdicts back — one verdict per
+# question. Amortizes the row context (which is expensive: Component →
+# FailureMode → Effect → Cause → DetectionControl chain plus all ratings
+# and rationales) across multiple questions, since each question would
+# otherwise re-send the same row block.
+#
+# For FMEA per_row this batches F-1.3, F-2.2, F-3.2 for a single row. F-3.1
+# stays on the single-question path because of its fmea_type guard — see
+# service.py orchestrator for that dispatch decision.
+#
+# Each verdict carries the `question_id` it evaluates. Order is not
+# significant — the caller matches by question_id. Every question sent in
+# the prompt MUST appear as question_id in exactly one verdict.
+#
+# The verdict itself uses the same shape as VERDICT_SCHEMA (verdict,
+# rationale, references). Questions are INDEPENDENT — the verdict on one
+# question must not depend on any other question's verdict for this row.
+
+MULTI_QUESTION_VERDICT_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "verdicts": {
+            "type": "array",
+            "minItems": 1,
+            "description": (
+                "Array of verdicts, one per question in the multi-question "
+                "batch. Every input question_id MUST appear as question_id "
+                "in exactly one verdict. Order is not significant — the "
+                "caller matches by question_id, not by position."
+            ),
+            "items": {
+                "type": "object",
+                "properties": {
+                    "question_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": (
+                            "The question identifier this verdict evaluates. "
+                            "Copy verbatim from the QUESTIONS block in the "
+                            "prompt (e.g. 'F-1.3', 'F-2.2', 'F-3.2')."
+                        ),
+                    },
+                    "verdict": {
+                        "type": "string",
+                        "enum": ["pass", "fail", "conditionally_pass", "n/a"],
+                    },
+                    "rationale": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": _RATIONALE_MAX_CHARS,
+                        "description": (
+                            "Question-specific rationale for THIS row. Same "
+                            "length/style rules as the single-verdict schema. "
+                            "Hard limit: 400 chars."
+                        ),
+                    },
+                    "references": {
+                        "type": "array",
+                        "description": (
+                            "Question-specific entity references for "
+                            "deep-linking. Empty list is acceptable when the "
+                            "verdict doesn't cite a specific entity beyond "
+                            "the row itself."
+                        ),
+                        "items": _REFERENCE_ITEM_SCHEMA,
+                    },
+                },
+                "required": ["question_id", "verdict", "rationale", "references"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["verdicts"],
+    "additionalProperties": False,
+}
+
+
 # ── Shared verdict rubric (single-verdict path) ──────────────────────────────
 
 VERDICT_RUBRIC = """\
@@ -234,7 +317,7 @@ deep-link to them.
 """
 
 
-# ── Batched-verdict rubric (Stage 2 batched path) ────────────────────────────
+# ── Batched-verdict rubric (Stage 2 row-batching path) ───────────────────────
 #
 # Same content rules as VERDICT_RUBRIC. Adds the mandatory row_id contract
 # and the ordering-doesn't-matter clarification, so the LLM emits a valid
@@ -278,6 +361,60 @@ row-specific — do not reuse the same rationale text across multiple rows.
 If two rows genuinely deserve the same verdict for the same reason, still
 write each rationale with the row's own specifics (component name, row
 number, etc.) so the reviewer sees which row the finding refers to.
+
+For "fail" and "conditionally_pass" verdicts, include this row's most
+relevant entities in the `references` array so the reviewer can deep-link.
+"""
+
+
+# ── Multi-question verdict rubric (Stage 3 question-batching path) ───────────
+#
+# Same content rules as VERDICT_RUBRIC. Adds the mandatory question_id
+# contract and the "questions are independent" clarification, so the LLM
+# emits a valid multi-question response without needing to re-derive rules
+# from the schema alone.
+
+MULTI_QUESTION_VERDICT_RUBRIC = """\
+Multi-question verdict rubric:
+
+You are evaluating ONE row against MULTIPLE questions in a single call.
+Return one verdict per question, using the SAME rules as single-question
+evaluation for verdict / rationale / references. Questions are
+INDEPENDENT — evaluating one question against this row must not influence
+another question's verdict for this row. Each question has its own
+criteria and evaluation focus.
+
+QUESTION MATCHING — CRITICAL:
+Each verdict MUST include a "question_id" field carrying the identifier
+of the question it evaluates (e.g. "F-1.3", "F-2.2", "F-3.2"). Copy the
+value verbatim from the QUESTIONS block in the prompt. The caller matches
+verdicts to questions by question_id, not by position, so you may emit
+verdicts in any order. Every question in the prompt must receive exactly
+one verdict — no skipping, no duplicates.
+
+PER-VERDICT CONTENT RULES (identical to single-question):
+
+- "pass": This question is fully satisfied for the row. Rationale = ONE
+  tight sentence confirming the satisfaction. State the conclusion, don't
+  enumerate every field.
+
+- "fail": This question is NOT satisfied for the row. Rationale = 2-3
+  sentences total: what is missing/wrong on this row for THIS question,
+  plus what the reviewer needs to change. Get to the point.
+
+- "conditionally_pass": Partially satisfied for this row on this question
+  — defensible but borderline. Rationale = 2-3 sentences total: what's
+  borderline, what would tighten it to a clean pass.
+
+- "n/a": This question is not applicable to this row. Rationale = ONE
+  sentence explaining why.
+
+LENGTH CAP per rationale: under 400 characters. Rationales must be
+question-specific — do not reuse the same rationale text across multiple
+questions. Each question is asking about a different aspect of the row
+(F-1.3 asks about derivation of measures; F-2.2 asks about consequence
+evaluation; F-3.2 asks about systematic fault identification), so the
+rationale must speak to THAT question's evaluation focus.
 
 For "fail" and "conditionally_pass" verdicts, include this row's most
 relevant entities in the `references` array so the reviewer can deep-link.

@@ -24,6 +24,15 @@ Three changes from the prior version:
   recompute_for_analysis (not at module top) to avoid a circular import.
   app.evaluator.__init__ pulls in app.evaluator.service, which imports
   this module — top-level imports here from app.evaluator close the cycle.
+
+Stage 3 update (question-batching)
+----------------------------------
+upsert_result now accepts an optional `batch_call_id` — a UUID shared by
+every verdict doc produced from the same batched LLM call (row_batch or
+multi_question). Single-row calls and deterministic verdicts leave it
+None. A sparse index on the field supports post-hoc cost reconstruction
+(sum tokens across all docs sharing a batch_call_id to recover the exact
+call total, since per-doc tokens are a proportional split).
 """
 
 from __future__ import annotations
@@ -116,6 +125,18 @@ class VerificationResultService:
             sparse=True,
         )
 
+        # Stage 3: batch_call_id lookup for post-hoc cost reconstruction.
+        # Sparse so single-row and deterministic docs (batch_call_id=None)
+        # don't consume index space — only batched calls carry the field.
+        # Query pattern: "for this batched call, give me every verdict it
+        # produced" so we can recover the exact per-call tokens (which are
+        # persisted as a proportional split across the batch's verdict docs).
+        await self.col.create_index(
+            "batch_call_id",
+            name="by_batch_call_id",
+            sparse=True,
+        )
+
     # ── Persistence ───────────────────────────────────────────────────────────
 
     async def upsert_result(
@@ -138,6 +159,8 @@ class VerificationResultService:
         # Option C — denormalized analysis pointers
         analysis_type:       Optional[str] = None,
         analysis_id:         Optional[str] = None,
+        # Stage 3 — group verdicts persisted from the same batched LLM call
+        batch_call_id:       Optional[str] = None,
     ) -> dict:
         """
         Upsert one row result. By construction the snapshot just matched
@@ -148,6 +171,15 @@ class VerificationResultService:
         recompute can find all results for an analysis in one indexed
         query. They're Optional to preserve call-site flexibility, but
         the evaluator always provides them.
+
+        batch_call_id is populated ONLY for verdicts produced by a
+        batched LLM call (row_batch or multi_question). Single-row LLM
+        calls and deterministic verdicts leave it None. All verdict docs
+        from the same batched call share the same batch_call_id, which
+        lets downstream analysis reconstruct the exact per-call tokens
+        by summing tokens across docs with the same batch_call_id — since
+        the per-doc tokens on batched calls are a proportional split of
+        the LLM-reported call total.
         """
         clean_refs: List[Dict[str, str]] = []
         for r in (references or []):
@@ -190,6 +222,13 @@ class VerificationResultService:
             # Option C — denormalized analysis pointers
             "analysis_type":       analysis_type,
             "analysis_id":         analysis_id,
+            # Stage 3 — batch grouping. NULL for single-row calls and for
+            # deterministic verdicts (no LLM call involved). Populated for
+            # row_batch and multi_question calls so downstream analysis can
+            # reconstruct actual per-call cost (each verdict doc carries
+            # only a proportional share of the call's tokens; the sum of
+            # docs sharing a batch_call_id gives the call total).
+            "batch_call_id":       batch_call_id,
         }
 
         await self.col.find_one_and_update(
@@ -468,12 +507,19 @@ class VerificationResultService:
 
         Pre-backfill docs may not have stale/orphaned/stale_diff fields;
         Pydantic defaults handle that gracefully.
+
+        Stage 3 note: batch_call_id is internal storage (used for cost
+        reconstruction). NOT surfaced in the API response — the frontend
+        doesn't need it. If a debug/observability endpoint ever needs it,
+        add a dedicated projection there.
         """
         d = dict(doc)
         d["id"] = str(d.pop("_id"))
 
         # content_hash is internal storage — strip before response.
         d.pop("content_hash", None)
+        # batch_call_id is internal storage — strip before response.
+        d.pop("batch_call_id", None)
 
         override = d.get("reviewer_override")
         effective = override["verdict"] if override else d.get("verdict")

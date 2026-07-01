@@ -3,19 +3,45 @@
 """
 Prompt builders dispatched by (analysis_type, scope).
 
-Each registered builder takes the standard kwargs (question_id,
-question_text, row, judgement_criteria) and returns the user-prompt
-string. The BUILDERS dict maps (analysis_type, scope) → builder.
+Three parallel registries exist:
 
-Why (analysis_type, scope) and not just scope:
+  BUILDERS
+    One builder per (analysis_type, scope). Evaluates ONE row against ONE
+    question. Always used when EVAL_BATCH_SIZE=1 AND EVAL_QUESTION_BATCH=0
+    (default). Also used as the fallback path when either batching mode
+    fails partially.
+
+  BATCH_BUILDERS   (Stage 2 — row-batching, currently parked)
+    One builder per (analysis_type, scope). Evaluates N rows against ONE
+    question in a single call. Activated by EVAL_BATCH_SIZE > 1.
+    Currently parked because our provider (StreamLake via OpenRouter) is
+    too slow to sustain the higher per-call output token count — batches
+    time out. See docs on Stage 2 for context.
+
+  MULTI_QUESTION_BUILDERS   (Stage 3 — question-batching)
+    One builder per analysis_type (no scope in the key — question-batching
+    only applies to per_row today). Evaluates ONE row against N questions
+    in a single call. Activated by EVAL_QUESTION_BATCH=1. Amortizes the
+    expensive row context across multiple questions.
+
+Why (analysis_type, scope) and not just scope for BUILDERS/BATCH_BUILDERS:
     Some scopes are shared by multiple analysis types — `whole_document`
     is one of them (HARA uses it, FMEA uses it, and the evaluation
     context for each is completely different). Keying on scope alone
     would force one whole_document builder to know about both HARA and
-    FMEA payload shapes, mixing concerns. Keying on (analysis_type,
-    scope) keeps each analysis's prompts in its own module.
+    FMEA payload shapes, mixing concerns.
+
+Why (analysis_type,) alone for MULTI_QUESTION_BUILDERS:
+    Question-batching is only meaningful when multiple LLM questions
+    share the same scope AND the same row grain. That's only true for
+    per_row today. If HARA gets a similar treatment later (e.g.
+    per_risk_assessment × 4 LLM questions), the key would become
+    (analysis_type, scope), matching the other two registries. Kept
+    simpler for now — YAGNI.
 
 Currently registered:
+
+  BUILDERS:
     ("hara", "per_hazard")
     ("hara", "per_scenario")
     ("hara", "per_risk_assessment")
@@ -24,36 +50,33 @@ Currently registered:
     ("fmea", "whole_document")
     ("fmea", "per_row")
 
-Batched builders (Stage 2)
---------------------------
-BATCH_BUILDERS is a parallel registry for scopes where the evaluator
-can send N rows in ONE LLM call and get back N verdicts, amortizing the
-fixed prompt overhead (system prompt, question text, criteria, rubric)
-across many rows.
-
-Batched builders take a DIFFERENT signature — a list of rows instead of
-a single row — so they cannot be registered in BUILDERS. The service
-layer dispatches to the batch path only when:
-    - The scope has a batch builder registered here, AND
-    - The question has a non-None single-row builder in BUILDERS
-      (deterministic-only questions are not batched — they never touch
-      the LLM), AND
-    - EVAL_BATCH_SIZE env var is > 1
-
-If any of those is false, the service falls back to the single-row
-BUILDERS path unchanged.
-
-The single-row builder in BUILDERS is preserved for two reasons:
-    1. It remains active when EVAL_BATCH_SIZE == 1 (rollback path).
-    2. It's the fallback for partial batch failures — when a batch call
-       returns fewer verdicts than rows sent, the missing rows retry
-       individually through the single-row path.
-
-Currently registered batched builders:
+  BATCH_BUILDERS:
     ("fmea", "per_row")
+
+  MULTI_QUESTION_BUILDERS:
+    "fmea"  → covers F-1.3, F-2.2, F-3.2 (see MULTI_QUESTION_IDS_BY_ANALYSIS)
+
+Dispatch precedence (see service.py):
+    1. If EVAL_QUESTION_BATCH=1 AND the question is in MULTI_QUESTION_IDS
+       for this analysis_type → multi-question path.
+    2. Else if EVAL_BATCH_SIZE>1 AND the scope has a batched builder AND
+       the question has a single-row builder → row-batching path.
+    3. Else → single-row BUILDERS path.
+
+If both env flags are set (EVAL_QUESTION_BATCH=1 AND EVAL_BATCH_SIZE>1),
+question-batching wins. The service layer emits a warning at startup so
+the misconfiguration is visible.
+
+The single-row builder in BUILDERS is preserved for four reasons:
+    1. It remains active when both batching modes are off (rollback path).
+    2. It is the fallback for partial row-batching failures.
+    3. It is the fallback for partial multi-question failures.
+    4. It handles per_row LLM questions NOT in the multi-question set
+       (e.g. F-3.1, which is excluded from multi-question because of its
+       fmea_type guard).
 """
 
-from typing import Any, Callable, Dict, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from app.evaluator.prompts.base import SYSTEM_PROMPT
 from app.evaluator.prompts.hara import (
@@ -70,9 +93,13 @@ from app.evaluator.prompts.fmea import (
 from app.evaluator.prompts.fmea.per_row_batch import (
     build_batch_user_prompt as fmea_per_row_batch_builder,
 )
+from app.evaluator.prompts.fmea.per_row_multi_question import (
+    build_multi_question_user_prompt as fmea_per_row_multi_question_builder,
+    MULTI_QUESTION_IDS as _FMEA_MULTI_QUESTION_IDS,
+)
 
 
-# ── Single-row builders (unchanged) ──────────────────────────────────────────
+# ── Single-row builders ──────────────────────────────────────────────────────
 #
 # (analysis_type, scope) → builder callable
 #
@@ -94,7 +121,7 @@ BUILDERS: Dict[Tuple[str, str], Callable[..., str]] = {
 }
 
 
-# ── Batched builders (Stage 2) ────────────────────────────────────────────────
+# ── Batched builders (Stage 2 row-batching) ──────────────────────────────────
 #
 # (analysis_type, scope) → batched builder callable.
 #
@@ -109,11 +136,52 @@ BUILDERS: Dict[Tuple[str, str], Callable[..., str]] = {
 #     no LLM call to batch) or F-2.1 (per_component, also deterministic).
 #   - HARA scopes are NOT batched currently. HARA row counts per scope tend
 #     to be small (a handful of hazards / scenarios / safety goals), so the
-#     fixed-overhead amortization gain is minimal. Can be added later if
-#     HARA reviews grow large enough to justify it.
+#     fixed-overhead amortization gain is minimal.
 #   - whole_document is not batched — it's already one call per question.
 BATCH_BUILDERS: Dict[Tuple[str, str], Callable[..., str]] = {
     ("fmea", "per_row"): fmea_per_row_batch_builder,
+}
+
+
+# ── Multi-question builders (Stage 3 question-batching) ──────────────────────
+#
+# analysis_type → multi-question builder callable.
+#
+# Multi-question builders take a single `row` dict AND a `questions` list,
+# and return a prompt asking for an array of verdicts under a `verdicts`
+# key. Each verdict carries a `question_id` field. See
+# verdict_schema.MULTI_QUESTION_VERDICT_SCHEMA for the response shape.
+#
+# Key shape note:
+#   The other two registries are keyed by (analysis_type, scope) because
+#   they support multiple scopes. Multi-question batching only applies to
+#   per_row today, so we key on analysis_type alone. If a second scope is
+#   ever added (e.g. HARA per_risk_assessment × 4 LLM questions), the key
+#   would become (analysis_type, scope) to match.
+#
+# Registry coverage:
+#   - "fmea": batches F-1.3, F-2.2, F-3.2 for a single row per call.
+#     F-3.1 is EXCLUDED — see per_row_multi_question.py module docstring
+#     for reasoning (fmea_type guard doesn't fit cleanly in a batched
+#     prompt).
+#   - HARA is not multi-question batched today.
+MULTI_QUESTION_BUILDERS: Dict[str, Callable[..., str]] = {
+    "fmea": fmea_per_row_multi_question_builder,
+}
+
+
+# ── Per-analysis question ID lists for multi-question batching ───────────────
+#
+# analysis_type → list of question IDs that get grouped into the
+# multi-question batch. Question IDs NOT in this list stay on the
+# single-row BUILDERS path even when EVAL_QUESTION_BATCH=1.
+#
+# For FMEA: F-1.3, F-2.2, F-3.2 (imported from per_row_multi_question.py
+# as the single source of truth for the FMEA multi-question set).
+# F-3.1 is intentionally not in the list — see that module's docstring.
+
+MULTI_QUESTION_IDS_BY_ANALYSIS: Dict[str, List[str]] = {
+    "fmea": list(_FMEA_MULTI_QUESTION_IDS),
 }
 
 
@@ -136,9 +204,10 @@ def get_builder(analysis_type: str, scope: str) -> Callable[..., str]:
     return BUILDERS[key]
 
 
-def get_batch_builder(analysis_type: str, scope: str) -> Callable[..., str] | None:
+def get_batch_builder(analysis_type: str, scope: str) -> Optional[Callable[..., str]]:
     """
-    Look up the batched prompt builder for (analysis_type, scope).
+    Look up the batched (row-batching) prompt builder for (analysis_type,
+    scope).
 
     Returns None if no batched builder is registered — this is a normal
     outcome for scopes that don't support batching (whole_document, HARA
@@ -152,10 +221,46 @@ def get_batch_builder(analysis_type: str, scope: str) -> Callable[..., str] | No
     return BATCH_BUILDERS.get((analysis_type, scope))
 
 
+def get_multi_question_builder(analysis_type: str) -> Optional[Callable[..., str]]:
+    """
+    Look up the multi-question (question-batching) prompt builder for an
+    analysis type.
+
+    Returns None if no multi-question builder is registered — this is a
+    normal outcome for analysis types that don't support question-
+    batching (HARA today). Callers should fall back to the single-row
+    BUILDERS path when None is returned.
+
+    Unlike get_builder(), this does NOT raise on miss. Question-batching
+    is opt-in per analysis_type, and "no multi-question builder
+    registered" is a valid configuration.
+    """
+    return MULTI_QUESTION_BUILDERS.get(analysis_type)
+
+
+def get_multi_question_ids(analysis_type: str) -> List[str]:
+    """
+    Return the list of question IDs that participate in multi-question
+    batching for a given analysis_type.
+
+    Returns an empty list if the analysis_type has no multi-question
+    grouping — safe to use as a membership check.
+
+    Used by the orchestrator to decide which per_row LLM questions get
+    grouped for a row and which stay on the single-row path. See
+    MULTI_QUESTION_IDS_BY_ANALYSIS for the current coverage.
+    """
+    return list(MULTI_QUESTION_IDS_BY_ANALYSIS.get(analysis_type, []))
+
+
 __all__ = [
     "BUILDERS",
     "BATCH_BUILDERS",
+    "MULTI_QUESTION_BUILDERS",
+    "MULTI_QUESTION_IDS_BY_ANALYSIS",
     "SYSTEM_PROMPT",
     "get_builder",
     "get_batch_builder",
+    "get_multi_question_builder",
+    "get_multi_question_ids",
 ]
