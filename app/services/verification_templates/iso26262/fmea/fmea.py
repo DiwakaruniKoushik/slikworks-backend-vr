@@ -23,8 +23,8 @@ Counts (chunk C):
   - F-5: 5 questions  (Formal aspects — document metadata §10.4.5 a-e)
   - Total: 26 questions
 
-Scope assignments (chunk C)
----------------------------
+Scope assignments
+-----------------
 F-1.1 / F-1.6 / F-1.7   → whole_document (LLM)
 F-1.2                    → per_row (deterministic: RPN<120 AND action_priority="Low")
 F-1.3                    → per_row (LLM)
@@ -38,8 +38,19 @@ F-3.2                    → per_row (LLM)
 F-3.3                    → per_row (deterministic: RPN<120 AND action_priority="Low")
 F-3.4                    → manual_only (n/a for all FMEA types in current SLIKWORKS scope)
 F-3.5                    → per_row (deterministic: three rationales populated)
-F-3.6 (NEW)              → per_row (LLM — rating consistency across rows)
+F-3.6                    → whole_document (LLM — rating consistency across the FMEA)
 F-4.* / F-5.*            → whole_document (LLM, formal aspects)
+
+F-3.6 scope note
+----------------
+F-3.6 was originally scoped per_row (one call per detection control, each
+seeing that row plus its peers). It was structurally mis-scoped — the
+question "are the ratings consistent across the FMEA?" is inherently a
+whole-document judgement. Per-row scope produced 44 near-duplicate verdicts
+per FMEA (~240K input tokens on a 44-row FMEA), often disagreeing on the
+same underlying inconsistency depending on which row was under evaluation.
+whole_document scope produces one holistic verdict citing specific rows
+in its references array. This cuts F-3.6 cost by ~98%.
 
 FMEA type parameter
 -------------------
@@ -122,8 +133,6 @@ def get_criteria(fmea_type: str) -> List[TemplateCriterion]:
     Raises ValueError (via get_builtin_criteria_fmea) if fmea_type is
     invalid.
     """
-    # Local helper to keep the per-question call site short. Captures
-    # fmea_type once for the whole template build.
     def _crit(qid: str) -> List[str]:
         return get_builtin_criteria_fmea(qid, fmea_type)
 
@@ -146,9 +155,6 @@ def get_criteria(fmea_type: str) -> List[TemplateCriterion]:
                     snapshot_fields=[],
                     judgement_criteria=_crit("F-1.1"),
                 ),
-                # F-1.2 → per_row, DETERMINISTIC.
-                # No LLM call — service.py routes this to fmea_deterministic_checks.
-                # The criteria bullets describe what the check does.
                 TemplateQuestion(
                     question_id="F-1.2",
                     text="ISO 26262 §8.4.1.2 — Do the results clearly indicate "
@@ -158,8 +164,6 @@ def get_criteria(fmea_type: str) -> List[TemplateCriterion]:
                     snapshot_fields=list(_PER_ROW_SNAPSHOT_FIELDS),
                     judgement_criteria=_crit("F-1.2"),
                 ),
-                # F-1.3 → per_row, LLM-evaluated. The per_row prompt builder
-                # (chunk D) gets called for every detection control row.
                 TemplateQuestion(
                     question_id="F-1.3",
                     text="ISO 26262 §8.4.1.3 — Where a safety goal or requirement "
@@ -170,9 +174,6 @@ def get_criteria(fmea_type: str) -> List[TemplateCriterion]:
                     snapshot_fields=list(_PER_ROW_SNAPSHOT_FIELDS),
                     judgement_criteria=_crit("F-1.3"),
                 ),
-                # F-1.4 → manual_only. Reviewer judges whether measures are
-                # implemented per Part 4/5/6. SLIKWORKS doesn't yet read those
-                # external work products, so no auto-evaluation is possible.
                 TemplateQuestion(
                     question_id="F-1.4",
                     text="ISO 26262 §8.4.1.4 — Are the derived measures "
@@ -183,9 +184,6 @@ def get_criteria(fmea_type: str) -> List[TemplateCriterion]:
                     snapshot_fields=[],
                     judgement_criteria=_crit("F-1.4"),
                 ),
-                # F-1.5 → manual_only. Future enhancement: link System Effects
-                # to HAZOP-mapped hazards once SLIKWORKS supports HAZOP-from-FMEA
-                # uploads. Until then reviewers judge manually.
                 TemplateQuestion(
                     question_id="F-1.5",
                     text="ISO 26262 §8.4.1.5 — Are newly identified hazards "
@@ -229,9 +227,6 @@ def get_criteria(fmea_type: str) -> List[TemplateCriterion]:
                         "latent / multiple-point / common-cause / cascading "
                         "failures.",
             questions=[
-                # F-2.1 → per_component, DETERMINISTIC.
-                # Pass iff every architecture component has ≥1 failure mode
-                # in the form sheet.
                 TemplateQuestion(
                     question_id="F-2.1",
                     text="ISO 26262 §8.4.2.1 — Do the qualitative analyses "
@@ -243,7 +238,6 @@ def get_criteria(fmea_type: str) -> List[TemplateCriterion]:
                     snapshot_fields=list(_PER_COMPONENT_SNAPSHOT_FIELDS),
                     judgement_criteria=_crit("F-2.1"),
                 ),
-                # F-2.2 → per_row, LLM-evaluated.
                 TemplateQuestion(
                     question_id="F-2.2",
                     text="ISO 26262 §8.4.2.2 — Is the consequence of each "
@@ -261,10 +255,6 @@ def get_criteria(fmea_type: str) -> List[TemplateCriterion]:
                     snapshot_fields=[],
                     judgement_criteria=_crit("F-2.3"),
                 ),
-                # F-2.4 → per_row, DETERMINISTIC.
-                # Shares the RPN<120 AND action_priority="Low" rule with F-1.2
-                # and F-3.3. fmea_deterministic_checks dispatches all three
-                # through the same helper.
                 TemplateQuestion(
                     question_id="F-2.4",
                     text="ISO 26262 §8.4.2.4 — Do the analyses identify "
@@ -280,7 +270,7 @@ def get_criteria(fmea_type: str) -> List[TemplateCriterion]:
             ],
         ),
 
-        # ── F-3: Quantitative safety analyses (§8.4.3.x + chunk-C F-3.6) ─────
+        # ── F-3: Quantitative safety analyses (§8.4.3.x + F-3.6) ─────────────
         TemplateCriterion(
             criterion_id="F-3",
             name="Quantitative Safety Analyses",
@@ -291,11 +281,6 @@ def get_criteria(fmea_type: str) -> List[TemplateCriterion]:
                         "Includes SLIKWORKS-specific F-3.6 (rating "
                         "consistency across rows).",
             questions=[
-                # F-3.1 → per_row, LLM-evaluated WITH fmea_type guard.
-                # System and SW FMEAs always emit one n/a row (random HW
-                # failure analysis is HW-specific). HW FMEAs get real per-row
-                # verdicts. The fmea_type check lives in the per_row prompt
-                # builder (chunk D).
                 TemplateQuestion(
                     question_id="F-3.1",
                     text="ISO 26262 §8.4.3.1 — Where quantitative analyses "
@@ -307,7 +292,6 @@ def get_criteria(fmea_type: str) -> List[TemplateCriterion]:
                     snapshot_fields=list(_PER_ROW_SNAPSHOT_FIELDS),
                     judgement_criteria=_crit("F-3.1"),
                 ),
-                # F-3.2 → per_row, LLM-evaluated.
                 TemplateQuestion(
                     question_id="F-3.2",
                     text="ISO 26262 §8.4.3.2 — Do the quantitative analyses "
@@ -318,8 +302,6 @@ def get_criteria(fmea_type: str) -> List[TemplateCriterion]:
                     snapshot_fields=list(_PER_ROW_SNAPSHOT_FIELDS),
                     judgement_criteria=_crit("F-3.2"),
                 ),
-                # F-3.3 → per_row, DETERMINISTIC (shares the RPN/action_priority
-                # check with F-1.2 and F-2.4).
                 TemplateQuestion(
                     question_id="F-3.3",
                     text="ISO 26262 §8.4.3.3 — Are potential safety-concept "
@@ -329,12 +311,6 @@ def get_criteria(fmea_type: str) -> List[TemplateCriterion]:
                     snapshot_fields=list(_PER_ROW_SNAPSHOT_FIELDS),
                     judgement_criteria=_crit("F-3.3"),
                 ),
-                # F-3.4 → manual_only. Diagnostic test interval, emergency-
-                # operation interval, and fault-detection-to-repair time are
-                # not tracked in SLIKWORKS at present, so this question can't
-                # be auto-evaluated. Reviewer marks manually (typically n/a
-                # for current SLIKWORKS scope, but kept editable in case
-                # external timing data is supplied).
                 TemplateQuestion(
                     question_id="F-3.4",
                     text="ISO 26262 §8.4.3.4 — Do the quantitative analyses "
@@ -345,9 +321,6 @@ def get_criteria(fmea_type: str) -> List[TemplateCriterion]:
                     snapshot_fields=[],
                     judgement_criteria=_crit("F-3.4"),
                 ),
-                # F-3.5 → per_row, DETERMINISTIC.
-                # Pass iff severity_rationale, design_prevention_control, and
-                # detectability_rationale are all populated.
                 TemplateQuestion(
                     question_id="F-3.5",
                     text="ISO 26262 §8.4.3.5 — Where qualitative analyses "
@@ -358,12 +331,13 @@ def get_criteria(fmea_type: str) -> List[TemplateCriterion]:
                     snapshot_fields=list(_PER_ROW_SNAPSHOT_FIELDS),
                     judgement_criteria=_crit("F-3.5"),
                 ),
-                # F-3.6 — NEW (chunk C). Rating consistency check.
-                # Per-row LLM. The per_row prompt builder (chunk E) passes
-                # peer rows (rows sharing the same system_effect_id /
-                # cause_id / safety_measure_ids) along with the current row
-                # so the LLM can flag inconsistent severity / occurrence /
-                # detectability ratings.
+                # F-3.6 — SLIKWORKS-specific rating consistency check.
+                # whole_document scope: one LLM call per FMEA that
+                # inspects all form-sheet rows and flags rating
+                # inconsistencies (severity ↔ system_effect,
+                # occurrence ↔ cause, detectability ↔ safety_measure set).
+                # See app/evaluator/prompts/fmea/whole_document.py for the
+                # F-3.6 guidance block that drives the prompt.
                 TemplateQuestion(
                     question_id="F-3.6",
                     text="SLIKWORKS rating consistency — Are the severity, "
@@ -372,8 +346,8 @@ def get_criteria(fmea_type: str) -> List[TemplateCriterion]:
                          "effect, occurrence from cause, and detectability "
                          "from the safety mechanism, so rows sharing those "
                          "elements should carry compatible ratings.",
-                    scope="per_row",
-                    snapshot_fields=list(_PER_ROW_SNAPSHOT_FIELDS),
+                    scope="whole_document",
+                    snapshot_fields=[],
                     judgement_criteria=_crit("F-3.6"),
                 ),
             ],

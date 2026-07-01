@@ -67,13 +67,15 @@ payload with timestamp + audit fields stripped, same pattern as HARA's
 loader. See app/evaluator/content_hash.py for the canonical hash function
 (used unchanged for FMEA — it strips the same key set).
 
-Peer rows for F-3.6 (chunk E)
------------------------------
-load_per_row_rows() attaches a `peers` dict to each row carrying three
-indexes: by_system_effect, by_cause, by_safety_measures. These drive the
-F-3.6 rating-consistency LLM prompt; other per-row questions ignore the
-field. Peer projections carry only the dimension being compared (severity,
-occurrence, or detectability + rationale) to keep prompt size focused.
+F-3.6 rating consistency
+------------------------
+F-3.6 was previously a per_row question driven by per-row peer indexing
+computed inside this loader. It has moved to whole_document scope; the
+whole_document row already carries every form-sheet row via
+`form_sheet_rows`, which is all F-3.6 needs. The peer-indexing code
+(three grouped indexes and per-row peer projections) has been removed
+accordingly — per_row rows are now leaner and load_per_row_rows is
+faster on large FMEAs (no O(n²) safety-measure-set grouping).
 """
 
 from __future__ import annotations
@@ -119,9 +121,8 @@ class FmeaDataLoader:
     load_per_row_rows() → list[dict]
         One row per detection control in the form sheet. Each row is the
         full chain (Component → FM → Effect → Cause → DC) flattened into
-        a single dict. Used by F-1.2, F-1.3, F-2.2, F-2.4, F-3.x.
-        Each row carries `snapshot` for staleness diffing AND `peers` for
-        F-3.6 rating-consistency comparison (chunk E).
+        a single dict. Used by F-1.3, F-2.2, F-3.1, F-3.2.
+        Each row carries `snapshot` for staleness diffing.
 
     load_per_component_rows() → list[dict]
         One row per architecture component, with failure_mode summary.
@@ -248,7 +249,8 @@ class FmeaDataLoader:
             "system_effects":          system_effects,
             "safety_measures":         safety_measures,
 
-            # Form sheet rows (F-1.2, F-2.x, F-3.x)
+            # Form sheet rows (F-1.2, F-2.x, F-3.x — including F-3.6 which
+            # groups these rows to detect rating inconsistencies)
             "form_sheet_rows":         rows,
 
             # Staleness anchors. The whole_document snapshot dict is empty
@@ -302,18 +304,6 @@ class FmeaDataLoader:
         Audit fields (status, recommendedAction, comments) are NOT in
         the snapshot — they change frequently without affecting the
         LLM's verdict.
-
-        Peers (chunk E):
-        Each row also carries a `peers` dict with three projections:
-        - by_system_effect: rows sharing this row's system_effect_id
-          (drives F-3.6 severity-consistency comparison)
-        - by_cause: rows sharing this row's cause_id
-          (drives F-3.6 occurrence-consistency comparison)
-        - by_safety_measures: rows sharing this row's safety_measure_ids
-          set, order-insensitive
-          (drives F-3.6 detectability-consistency comparison)
-        Each peer entry carries ONLY the dimension being compared, not
-        the full chain — keeps F-3.6 prompts focused.
 
         Returns an empty list if the form sheet hasn't been generated yet
         or has no detection controls.
@@ -452,24 +442,6 @@ class FmeaDataLoader:
         # in the natural reading order of the form sheet. None rowNumbers
         # sort to the end.
         rows.sort(key=lambda r: (r.get("row_number") is None, r.get("row_number") or 0))
-
-        # ── Peer computation for F-3.6 (rating consistency) ─────────────────
-        #
-        # Each row gets a `peers` dict with three lists — other rows that
-        # share its system_effect_id, cause_id, or safety_measure_ids set.
-        # F-3.6's prompt builder compares the current row's ratings against
-        # these peers to detect inconsistencies. Other LLM per-row questions
-        # carry the peer data but ignore it (a few extra bytes per row at
-        # serialization time; no compute cost).
-        #
-        # Equality rules:
-        #   - system_effect_id, cause_id: scalar id equality. Rows with
-        #     null/empty id values are not peers (we don't pair null with null).
-        #   - safety_measure_ids: order-insensitive set equality. Two rows
-        #     with the same set of SM ids (in any order) are peers, INCLUDING
-        #     two rows with empty sets — both signal "no safety measures",
-        #     which is itself a meaningful equivalence class.
-        _attach_peers_for_consistency(rows)
 
         return rows
 
@@ -746,125 +718,3 @@ def _flatten_form_sheet(
     }
 
     return rows, counts
-
-
-# ── Peer computation for F-3.6 (rating consistency) ──────────────────────────
-
-def _attach_peers_for_consistency(rows: List[Dict[str, Any]]) -> None:
-    """
-    Mutate each row in `rows` to add a `peers` dict with the rows it
-    should be compared against for F-3.6 rating consistency.
-
-    Three peer dimensions:
-      - by_system_effect: rows with the same system_effect_id
-                          (drives severity comparison)
-      - by_cause:         rows with the same cause_id
-                          (drives occurrence comparison)
-      - by_safety_measures: rows with the same set of safety_measure_ids
-                          (drives detectability comparison)
-
-    Each row is excluded from its own peer lists (a row isn't its own peer).
-    Each peer entry carries ONLY the fields relevant to the comparison
-    dimension — system_effect peers carry severity, cause peers carry
-    occurrence, safety_measure peers carry detectability. This keeps the
-    F-3.6 prompt focused and avoids ballooning token usage.
-
-    No-peer rows (rows whose system_effect_id, cause_id, or
-    safety_measure_ids are unique in the FMEA) get empty lists in the
-    corresponding peer dimension — the prompt builder treats empty peer
-    lists as "no peers to compare against, this dimension passes."
-    """
-    # Build three indexes from row identity → list of row references.
-    # We index by row's identifying field then filter `self` out at
-    # attachment time.
-    by_se: Dict[str, List[Dict[str, Any]]]    = {}
-    by_cause: Dict[str, List[Dict[str, Any]]] = {}
-    # Safety measures: key by a tuple of sorted ids (or the empty tuple).
-    by_sm: Dict[tuple, List[Dict[str, Any]]]  = {}
-
-    for r in rows:
-        se_id = r.get("system_effect_id")
-        if se_id:
-            by_se.setdefault(se_id, []).append(r)
-
-        cause_id = r.get("cause_id")
-        if cause_id:
-            by_cause.setdefault(cause_id, []).append(r)
-
-        # Empty list → empty tuple; non-empty → sorted tuple for set equality
-        sm_key = tuple(sorted(r.get("safety_measure_ids") or []))
-        by_sm.setdefault(sm_key, []).append(r)
-
-    # Attach per-row peer lists. We project peers down to minimal shape
-    # per dimension to keep prompt size focused.
-    for r in rows:
-        own_dc_id = r.get("detection_control_id")
-
-        # by_system_effect → severity comparison
-        se_id = r.get("system_effect_id")
-        se_peers_raw = by_se.get(se_id, []) if se_id else []
-        se_peers = [
-            _project_for_severity(p)
-            for p in se_peers_raw
-            if p.get("detection_control_id") != own_dc_id
-        ]
-
-        # by_cause → occurrence comparison
-        cause_id = r.get("cause_id")
-        cause_peers_raw = by_cause.get(cause_id, []) if cause_id else []
-        cause_peers = [
-            _project_for_occurrence(p)
-            for p in cause_peers_raw
-            if p.get("detection_control_id") != own_dc_id
-        ]
-
-        # by_safety_measures → detectability comparison
-        sm_key = tuple(sorted(r.get("safety_measure_ids") or []))
-        sm_peers_raw = by_sm.get(sm_key, [])
-        sm_peers = [
-            _project_for_detectability(p)
-            for p in sm_peers_raw
-            if p.get("detection_control_id") != own_dc_id
-        ]
-
-        r["peers"] = {
-            "by_system_effect":   se_peers,
-            "by_cause":           cause_peers,
-            "by_safety_measures": sm_peers,
-        }
-
-
-def _project_for_severity(r: Dict[str, Any]) -> Dict[str, Any]:
-    """Peer projection for severity-dimension comparison."""
-    return {
-        "row_number":         r.get("row_number"),
-        "detection_control_id": r.get("detection_control_id"),
-        "component_name":     r.get("component_name") or "",
-        "failure_mode":       r.get("failure_mode") or "",
-        "severity":           r.get("severity"),
-        "severity_rationale": r.get("severity_rationale") or "",
-    }
-
-
-def _project_for_occurrence(r: Dict[str, Any]) -> Dict[str, Any]:
-    """Peer projection for occurrence-dimension comparison."""
-    return {
-        "row_number":                r.get("row_number"),
-        "detection_control_id":      r.get("detection_control_id"),
-        "component_name":            r.get("component_name") or "",
-        "failure_mode":              r.get("failure_mode") or "",
-        "occurrence":                r.get("occurrence"),
-        "design_prevention_control": r.get("design_prevention_control") or "",
-    }
-
-
-def _project_for_detectability(r: Dict[str, Any]) -> Dict[str, Any]:
-    """Peer projection for detectability-dimension comparison."""
-    return {
-        "row_number":              r.get("row_number"),
-        "detection_control_id":    r.get("detection_control_id"),
-        "component_name":          r.get("component_name") or "",
-        "failure_mode":            r.get("failure_mode") or "",
-        "detectability":           r.get("detectability"),
-        "detectability_rationale": r.get("detectability_rationale") or "",
-    }

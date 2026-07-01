@@ -13,14 +13,16 @@ before this builder is invoked):
     F-3.1 — quantitative data for HW architectural metrics
             (System/SW: forced n/a via the fmea_type guard below)
     F-3.2 — systematic fault identification
-    F-3.6 — rating consistency across rows (peer-row data attached
-            by the data loader; rendered here for the F-3.6 prompt only)
+
+F-3.6 (rating consistency across rows) was previously scoped per_row
+here — it has moved to whole_document scope. See
+app/evaluator/prompts/fmea/whole_document.py for its guidance block.
+The move was structural: F-3.6 is inherently about the whole FMEA
+(are ratings consistent across rows?), not about a single row.
 
 Each row carries the full Component → FailureMode → Effect → Cause →
 DetectionControl chain plus the row's ratings (severity, occurrence,
-detectability, RPN, action_priority) and rationales. For F-3.6 the row
-also carries a `peers` dict from the data loader with rows sharing the
-current row's system_effect / cause / safety_measure_ids.
+detectability, RPN, action_priority) and rationales.
 
 Snapshot fields are NOT included in the prompt — they're a staleness
 implementation detail, not LLM-visible. The fields that matter to the
@@ -47,8 +49,7 @@ PER-ROW EVALUATION CONVENTIONS:
    You are evaluating ONE form-sheet row in isolation. The row carries
    the full chain Component → Failure Mode → Effect → Cause →
    Detection Control. Make your verdict about THIS row only — do not
-   speculate about other rows of the FMEA (the F-3.6 question is the
-   one exception; for F-3.6 you compare against the supplied peer rows).
+   speculate about other rows of the FMEA.
 
 2. ENTITY IDS FOR REFERENCES
    When citing this row in your `references` array, use the most
@@ -202,65 +203,6 @@ return n/a with rationale "SW FMEA: random failure quantification is
 not applicable; software faults are systematic and identified
 qualitatively instead."
 """,
-
-    # ── F-3.6 — rating consistency across peer rows ──────────────────────────
-    "F-3.6": """\
-EVALUATION FOCUS for F-3.6 (SLIKWORKS rating consistency):
-Judge whether THIS row's severity, occurrence, and detectability ratings
-are consistent with peer rows in the same FMEA that share its system
-effect, cause, or safety measure set.
-
-Per SLIKWORKS convention:
-  - Severity is determined by the system_effect.
-    Rows sharing the same system_effect_id should carry the same severity.
-  - Occurrence is determined by the cause.
-    Rows sharing the same cause_id should carry the same occurrence.
-  - Detectability is determined by the safety_measure_ids set.
-    Rows sharing the same set of safety measure ids should carry the
-    same detectability.
-
-The PEER ROWS sections below list the rows you must compare against,
-grouped by dimension. Each peer carries only the rating relevant to its
-dimension. For two rows to share a safety-measure set, the sets must be
-EQUAL (order-insensitive). Rows with empty sets are peers of other rows
-with empty sets.
-
-VERDICT LOGIC (apply per dimension, then combine):
-
-1. SEVERITY (compared against peers in `by_system_effect`):
-   - No peers → this dimension passes (nothing to compare).
-   - This row's severity is null → fail (cannot judge consistency without
-     a rating; cite the missing rating).
-   - All peers have the same severity as this row → this dimension passes.
-   - Peers differ, AND the rationales (this row's and the peers') explain
-     why the difference is legitimate → this dimension conditionally
-     passes. Document the inconsistency.
-   - Peers differ WITHOUT rationale explaining why → this dimension fails.
-
-2. OCCURRENCE (compared against peers in `by_cause`):
-   Same logic as severity. The relevant "rationale" field is
-   design_prevention_control (which serves as the occurrence rationale
-   in SLIKWORKS — Cause has no separate occurrence_rationale field).
-
-3. DETECTABILITY (compared against peers in `by_safety_measures`):
-   Same logic as severity. The relevant rationale is
-   detectability_rationale.
-
-OVERALL VERDICT (combine the three dimension verdicts):
-  - All three dimensions pass → pass.
-  - At least one dimension fails → fail. State which dimension(s) failed
-    and which peer row(s) drove the disagreement.
-  - No failures, but at least one conditional pass → conditionally pass.
-    State which dimension is borderline and why.
-  - No peers in ANY dimension → pass with rationale "no peer rows in this
-    FMEA share the system effect, cause, or safety measures."
-
-EVIDENCE CITATIONS:
-When you cite a disagreement, reference the disagreeing peer's
-detection_control_id in your `references` array. Most useful citation
-order: this row's detection_control_id first, then 1-2 peers that drive
-the verdict. Cite at most 3 entities total.
-""",
 }
 
 
@@ -283,9 +225,6 @@ def build_user_prompt(
         We still go through the LLM (rather than synthesising the row
         in the evaluator) so the response is uniformly schema-validated
         and the verdict_schema's "n/a" verdict is emitted normally.
-      - F-3.6: peer rows attached by the data loader are rendered into
-        the data block so the LLM can compare ratings across rows sharing
-        the same system_effect, cause, or safety_measure_ids set.
 
     Anything else falls through to the standard data + question +
     judgement criteria envelope.
@@ -403,13 +342,6 @@ RISK:
   recommended_action:   {_show(row.get('recommended_action'))}
 """
 
-    # ── F-3.6 peer-row data ────────────────────────────────────────────────
-    # Peer rows are only relevant to F-3.6. Other LLM per-row questions
-    # ignore the peers dict on the row even though the data loader populates
-    # it; rendering peers for them would just waste tokens.
-    if question_id == "F-3.6":
-        data_block += _render_peer_rows(row)
-
     guidance = QUESTION_GUIDANCE.get(question_id, "")
     if guidance:
         data_block = data_block + "\n" + guidance
@@ -420,77 +352,3 @@ RISK:
         data_block=data_block,
         judgement_criteria=judgement_criteria,
     )
-
-
-# ── F-3.6 peer rendering helper ──────────────────────────────────────────────
-
-def _render_peer_rows(row: Dict[str, Any]) -> str:
-    """
-    Render the peers dict (attached by FmeaDataLoader.load_per_row_rows)
-    as three text blocks: by_system_effect, by_cause, by_safety_measures.
-
-    Empty peer lists are shown explicitly with "(no peers)" so the LLM
-    doesn't second-guess whether the data is missing vs. genuinely empty.
-    """
-    peers = row.get("peers") or {}
-    se_peers    = peers.get("by_system_effect")    or []
-    cause_peers = peers.get("by_cause")            or []
-    sm_peers    = peers.get("by_safety_measures")  or []
-
-    def _fmt_severity_peer(p: Dict[str, Any]) -> str:
-        return (
-            f"    Row {p.get('row_number') or '—'} "
-            f"[{p.get('component_name', '—')} / {p.get('failure_mode', '—')}]: "
-            f"severity={p.get('severity')!s}, "
-            f"rationale={p.get('severity_rationale') or '(empty)'}"
-        )
-
-    def _fmt_occurrence_peer(p: Dict[str, Any]) -> str:
-        return (
-            f"    Row {p.get('row_number') or '—'} "
-            f"[{p.get('component_name', '—')} / {p.get('failure_mode', '—')}]: "
-            f"occurrence={p.get('occurrence')!s}, "
-            f"dpc={p.get('design_prevention_control') or '(empty)'}"
-        )
-
-    def _fmt_detectability_peer(p: Dict[str, Any]) -> str:
-        return (
-            f"    Row {p.get('row_number') or '—'} "
-            f"[{p.get('component_name', '—')} / {p.get('failure_mode', '—')}]: "
-            f"detectability={p.get('detectability')!s}, "
-            f"rationale={p.get('detectability_rationale') or '(empty)'}"
-        )
-
-    se_block = (
-        "\n".join(_fmt_severity_peer(p) for p in se_peers)
-        if se_peers else "    (no peers — no other row shares this row's system_effect_id)"
-    )
-    cause_block = (
-        "\n".join(_fmt_occurrence_peer(p) for p in cause_peers)
-        if cause_peers else "    (no peers — no other row shares this row's cause_id)"
-    )
-    sm_block = (
-        "\n".join(_fmt_detectability_peer(p) for p in sm_peers)
-        if sm_peers else "    (no peers — no other row shares this row's safety_measure_ids set)"
-    )
-
-    return f"""
-
-────────────────────────────────────────────────────────────────────
-PEER ROWS FOR RATING CONSISTENCY (F-3.6 only):
-
-This row's severity, occurrence, and detectability should each be
-consistent with the peer rows below in their respective dimensions.
-
-BY SYSTEM EFFECT (severity comparison):
-  Peers sharing system_effect_id={row.get('system_effect_id') or '—'}:
-{se_block}
-
-BY CAUSE (occurrence comparison):
-  Peers sharing cause_id={row.get('cause_id') or '—'}:
-{cause_block}
-
-BY SAFETY MEASURES (detectability comparison):
-  Peers sharing safety_measure_ids={row.get('safety_measure_ids') or []}:
-{sm_block}
-"""

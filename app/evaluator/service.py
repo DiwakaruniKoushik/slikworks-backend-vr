@@ -24,6 +24,35 @@ via the override endpoint.
 Concurrency knobs:
     EVAL_MAX_CONCURRENCY            — in-flight LLM calls per question (default 10)
     EVAL_MAX_QUESTION_CONCURRENCY   — concurrent questions in bulk eval (default 3)
+    EVAL_BATCH_SIZE                 — rows per batched LLM call (default 1 = disabled)
+
+Batching (EVAL_BATCH_SIZE)
+--------------------------
+When EVAL_BATCH_SIZE > 1 AND the (analysis_type, scope) pair has a
+batched prompt builder registered AND the question has a single-row
+LLM builder (i.e. it's not a deterministic-only question), the
+evaluator chunks the row list into batches of size EVAL_BATCH_SIZE
+and dispatches each batch to a SINGLE LLM call that returns an array
+of verdicts.
+
+For FMEA per_row this batches F-1.3, F-2.2, F-3.1, F-3.2 (the four LLM
+per_row questions). Deterministic per_row questions (F-1.2, F-2.4, F-3.3,
+F-3.5) are unaffected — they never enter the LLM path and are handled
+by the deterministic fast path inside _evaluate_one_row.
+
+Batch failure handling
+----------------------
+If a batch returns fewer verdicts than rows sent (LLM truncated, malformed
+JSON, hallucinated row_ids), the missing rows retry INDIVIDUALLY via
+_evaluate_one_row. This preserves correctness at the cost of an extra
+retry call for the missing subset. The single-row path is preserved
+verbatim for exactly this reason — it's both the pre-batching behavior
+AND the fallback path for partial batch failures.
+
+Rollback
+--------
+Setting EVAL_BATCH_SIZE=1 (or unsetting the env var) reverts to the
+pre-Stage-2 single-row behavior for every question. No code redeploy.
 
 Analysis dispatch
 -----------------
@@ -66,7 +95,7 @@ import asyncio
 import logging
 import os
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from bson import ObjectId
 from fastapi import HTTPException
@@ -81,8 +110,8 @@ from app.evaluator.data_loaders import (
 )
 from app.evaluator.deterministic_checks import try_deterministic_verdict
 from app.evaluator.fmea_deterministic_checks import try_fmea_deterministic_verdict
-from app.evaluator.prompts import SYSTEM_PROMPT, get_builder
-from app.evaluator.verdict_schema import VERDICT_SCHEMA
+from app.evaluator.prompts import SYSTEM_PROMPT, get_builder, get_batch_builder
+from app.evaluator.verdict_schema import VERDICT_SCHEMA, BATCH_VERDICT_SCHEMA
 from app.llm import LLMClient, LLMError, LLMMessage, get_llm_client
 from app.services.verification_job_service import VerificationJobService
 from app.services.verification_result_service import VerificationResultService
@@ -127,7 +156,18 @@ def get_loader_for_analysis(
 
 DEFAULT_MAX_CONCURRENCY          = 10   # per-question (row-level)
 DEFAULT_MAX_QUESTION_CONCURRENCY = 3    # bulk-eval (question-level)
-MAX_TOKENS = 1024                       # cap per call; rationales should be well under this
+DEFAULT_BATCH_SIZE               = 1    # 1 = batching disabled
+
+# Per-call output token cap for SINGLE-ROW LLM calls. Each single-row verdict
+# fits comfortably in 1024 tokens (short rationale + up to 5 references).
+MAX_TOKENS = 1024
+
+# Per-call output token cap for BATCHED LLM calls. Sized to fit
+# EVAL_BATCH_SIZE verdicts × ~150 tokens per verdict, with headroom.
+# At the recommended batch size of 15, budget is ~2250; we set 4096
+# so Qwen has room to produce full-length rationales for a full batch
+# plus a safety margin without ever truncating mid-array.
+BATCH_MAX_TOKENS = 4096
 
 
 def _max_concurrency() -> int:
@@ -150,6 +190,27 @@ def _max_question_concurrency() -> int:
         return max(1, int(raw))
     except ValueError:
         return DEFAULT_MAX_QUESTION_CONCURRENCY
+
+
+def _batch_size() -> int:
+    """
+    Per-batch row count for the batched LLM path.
+
+    - EVAL_BATCH_SIZE=1 (default) or unset → batching disabled;
+      evaluator uses the single-row LLM path for every row.
+    - EVAL_BATCH_SIZE>1 → rows are chunked into groups of this size and
+      dispatched to the batched LLM call, ONE call per batch.
+
+    Set to 15 for recommended cost/quality tradeoff after Stage 1 verification.
+    Set to 1 to instantly revert to Stage 1 behavior (no code redeploy).
+    """
+    raw = os.getenv("EVAL_BATCH_SIZE")
+    if not raw:
+        return DEFAULT_BATCH_SIZE
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return DEFAULT_BATCH_SIZE
 
 
 # ── Result shapes ─────────────────────────────────────────────────────────────
@@ -208,6 +269,24 @@ class EvaluatorService:
         Job tracking: if `job_id` is provided, increments job progress as
         rows complete. Caller is responsible for marking the job
         completed/failed at the end.
+
+        Dispatch model
+        --------------
+        Deterministic fast path is invoked per-row inside _evaluate_one_row
+        for every question — its cost is one function call per row and it
+        returns None quickly for questions that aren't in the deterministic
+        registry.
+
+        For rows that fall through to the LLM path, the dispatch is:
+            - Batched: if (analysis_type, scope) has a batched builder,
+              scope is per_row, single-row builder exists, and
+              EVAL_BATCH_SIZE > 1 → batch rows and dispatch to
+              _evaluate_row_batch.
+            - Single-row: otherwise → dispatch each row to _evaluate_one_row.
+
+        The single-row path is preserved verbatim; it's both the pre-Stage-2
+        behavior AND the fallback for partial batch failures inside
+        _evaluate_row_batch.
         """
         review, criterion, question = await self._lookup_question(review_id, question_id)
         scope = question.get("scope")
@@ -244,7 +323,7 @@ class EvaluatorService:
         # path first; only if it declines a row do we need a builder.
         # If a row needs the LLM path with builder=None, _evaluate_one_row
         # surfaces a clear configuration error per-row.
-        builder = None
+        builder: Optional[Callable[..., str]] = None
         try:
             builder = get_builder(analysis_type, scope)
         except KeyError:
@@ -256,6 +335,13 @@ class EvaluatorService:
                 "deterministic fast path for question %s.",
                 analysis_type, scope, question_id,
             )
+
+        # Stage 2: batched builder lookup. Returns None if no batched
+        # builder is registered for this (analysis_type, scope) — safe,
+        # we fall back to the single-row path.
+        batch_builder: Optional[Callable[..., str]] = get_batch_builder(
+            analysis_type, scope,
+        )
 
         analysis_id = review.get("analysis_id")
         if not analysis_id:
@@ -290,42 +376,86 @@ class EvaluatorService:
                 skipped_reason="no_rows",
             )
 
-        # Build per-row evaluation tasks
+        # Common evaluation context — shared by both single-row and batched paths
         criterion_id       = criterion["criterion_id"]
         question_text      = question["text"]
-        # Resolved at the question level — same criteria list applies to every
-        # row of this question. Empty list/None → no JUDGEMENT CRITERIA block
-        # in the prompt; LLM falls back to question text + platform guidance.
         judgement_criteria = question.get("judgement_criteria") or []
 
         llm = get_llm_client()
         evaluated_by_label = f"llm:{llm.provider}:{llm.model}"
 
-        sem = asyncio.Semaphore(_max_concurrency())
-        tasks = [
-            self._evaluate_one_row(
-                sem=sem,
+        # ── Dispatch: batched vs single-row ─────────────────────────────────
+        #
+        # Batch eligibility (all must be true):
+        #   1. Scope has a batched builder registered
+        #   2. Scope has a single-row LLM builder (so it's LLM-evaluable,
+        #      not deterministic-only)
+        #   3. EVAL_BATCH_SIZE > 1
+        #   4. Scope is per_row (batching only applies to per-row today —
+        #      whole_document is already one call; per_component is
+        #      deterministic and doesn't reach the LLM path)
+        #
+        # If any is false, use the single-row path unchanged.
+
+        batch_size = _batch_size()
+        should_batch = (
+            batch_builder is not None
+            and builder is not None
+            and batch_size > 1
+            and scope == "per_row"
+        )
+
+        if should_batch:
+            log.info(
+                "Evaluating question %s with batching: %d rows, batch_size=%d, "
+                "expected batches=%d",
+                question_id, len(rows), batch_size,
+                (len(rows) + batch_size - 1) // batch_size,
+            )
+            succeeded, failed = await self._evaluate_question_batched(
                 llm=llm,
                 review_id=review_id,
                 criterion_id=criterion_id,
                 question_id=question_id,
                 question_text=question_text,
                 scope=scope,
-                builder=builder,
-                row=row,
+                single_row_builder=builder,
+                batch_builder=batch_builder,
+                rows=rows,
                 document_updated_at=document_updated_at,
                 evaluated_by_label=evaluated_by_label,
                 job_id=job_id,
                 judgement_criteria=judgement_criteria,
                 analysis_type=analysis_type,
                 analysis_id=analysis_id,
+                batch_size=batch_size,
             )
-            for row in rows
-        ]
-
-        results = await asyncio.gather(*tasks, return_exceptions=False)
-        succeeded = sum(1 for ok in results if ok)
-        failed    = len(results) - succeeded
+        else:
+            # Single-row path — unchanged from Stage 1
+            sem = asyncio.Semaphore(_max_concurrency())
+            tasks = [
+                self._evaluate_one_row(
+                    sem=sem,
+                    llm=llm,
+                    review_id=review_id,
+                    criterion_id=criterion_id,
+                    question_id=question_id,
+                    question_text=question_text,
+                    scope=scope,
+                    builder=builder,
+                    row=row,
+                    document_updated_at=document_updated_at,
+                    evaluated_by_label=evaluated_by_label,
+                    job_id=job_id,
+                    judgement_criteria=judgement_criteria,
+                    analysis_type=analysis_type,
+                    analysis_id=analysis_id,
+                )
+                for row in rows
+            ]
+            results = await asyncio.gather(*tasks, return_exceptions=False)
+            succeeded = sum(1 for ok in results if ok)
+            failed    = len(results) - succeeded
 
         return QuestionEvaluationResult(
             question_id=question_id,
@@ -381,9 +511,9 @@ class EvaluatorService:
         q_concurrency = _max_question_concurrency()
         log.info(
             "Bulk eval starting: review=%s, %d questions total, %d to evaluate "
-            "(question-concurrency=%d, row-concurrency=%d), %d skipped (manual)",
+            "(question-concurrency=%d, row-concurrency=%d, batch_size=%d), %d skipped (manual)",
             review_id, len(all_questions), len(evaluable),
-            q_concurrency, _max_concurrency(), skipped,
+            q_concurrency, _max_concurrency(), _batch_size(), skipped,
         )
 
         # Set the job's total to the count of evaluable questions
@@ -461,7 +591,575 @@ class EvaluatorService:
             questions_skipped=skipped,
         )
 
-    # ── Per-row execution ────────────────────────────────────────────────────
+    # ── Batched-question orchestrator ────────────────────────────────────────
+
+    async def _evaluate_question_batched(
+        self,
+        *,
+        llm:                 LLMClient,
+        review_id:           str,
+        criterion_id:        str,
+        question_id:         str,
+        question_text:       str,
+        scope:               str,
+        single_row_builder:  Callable[..., str],
+        batch_builder:       Callable[..., str],
+        rows:                List[Dict[str, Any]],
+        document_updated_at: Optional[Any],
+        evaluated_by_label:  str,
+        job_id:              Optional[str],
+        judgement_criteria:  List[str],
+        analysis_type:       str,
+        analysis_id:         str,
+        batch_size:          int,
+    ) -> Tuple[int, int]:
+        """
+        Evaluate all rows of a question via batched LLM calls.
+
+        Splits rows into chunks of `batch_size`, dispatches each chunk to
+        _evaluate_row_batch, and aggregates the succeeded/failed counts.
+
+        Deterministic fast-path handling
+        --------------------------------
+        Rows that resolve deterministically (via try_deterministic_verdict
+        or try_fmea_deterministic_verdict) are pulled OUT of the row list
+        and evaluated individually via _evaluate_one_row BEFORE batching.
+        This is defensive — the batched builder is registered for per_row
+        scope where none of the deterministic questions live today, so in
+        practice this branch never fires. But if a deterministic question
+        is ever added to a scope that also has an LLM builder, this keeps
+        the deterministic fast path from being batched (which would send
+        deterministic rows to the LLM and defeat the purpose).
+
+        Concurrency: the row-level semaphore caps in-flight BATCHES, not
+        in-flight rows. With batch_size=15 and semaphore=10, peak
+        in-flight rows is 150. That's fine for OpenRouter capacity, and
+        each batch is one HTTP request, so provider rate limits count
+        batches, not rows.
+
+        Returns:
+            (succeeded, failed) row counts across all batches.
+        """
+        # Split off deterministic rows for individual evaluation. In current
+        # config this list is always empty (deterministic per_row questions
+        # aren't registered in BATCH_BUILDERS), but keeping the branch
+        # future-proofs the orchestrator.
+        deterministic_rows: List[Dict[str, Any]] = []
+        llm_rows: List[Dict[str, Any]] = []
+        for row in rows:
+            det = try_deterministic_verdict(question_id, scope, row)
+            if det is None:
+                det = try_fmea_deterministic_verdict(question_id, scope, row)
+            if det is not None:
+                deterministic_rows.append(row)
+            else:
+                llm_rows.append(row)
+
+        # Wrap concurrency around the batched dispatch. Semaphore caps
+        # concurrent BATCH calls; each batch is one LLM call.
+        sem = asyncio.Semaphore(_max_concurrency())
+
+        # Individual-row tasks for deterministic rows (typically none, see
+        # docstring). These share the single-row path so they get logged
+        # with evaluator_label="deterministic:..." like normal.
+        det_tasks = [
+            self._evaluate_one_row(
+                sem=sem,
+                llm=llm,
+                review_id=review_id,
+                criterion_id=criterion_id,
+                question_id=question_id,
+                question_text=question_text,
+                scope=scope,
+                builder=single_row_builder,
+                row=row,
+                document_updated_at=document_updated_at,
+                evaluated_by_label=evaluated_by_label,
+                job_id=job_id,
+                judgement_criteria=judgement_criteria,
+                analysis_type=analysis_type,
+                analysis_id=analysis_id,
+            )
+            for row in deterministic_rows
+        ]
+
+        # Chunk LLM rows into batches
+        batches: List[List[Dict[str, Any]]] = [
+            llm_rows[i : i + batch_size]
+            for i in range(0, len(llm_rows), batch_size)
+        ]
+
+        batch_tasks = [
+            self._evaluate_row_batch(
+                sem=sem,
+                llm=llm,
+                review_id=review_id,
+                criterion_id=criterion_id,
+                question_id=question_id,
+                question_text=question_text,
+                scope=scope,
+                batch_builder=batch_builder,
+                single_row_builder=single_row_builder,
+                batch=batch,
+                document_updated_at=document_updated_at,
+                evaluated_by_label=evaluated_by_label,
+                job_id=job_id,
+                judgement_criteria=judgement_criteria,
+                analysis_type=analysis_type,
+                analysis_id=analysis_id,
+            )
+            for batch in batches
+        ]
+
+        # Gather everything. Batch tasks return (succeeded, failed) tuples;
+        # deterministic tasks return bools like _evaluate_one_row.
+        det_results, batch_results = await asyncio.gather(
+            asyncio.gather(*det_tasks, return_exceptions=False),
+            asyncio.gather(*batch_tasks, return_exceptions=False),
+        )
+
+        det_succeeded = sum(1 for ok in det_results if ok)
+        det_failed    = len(det_results) - det_succeeded
+
+        batch_succeeded = sum(s for (s, _) in batch_results)
+        batch_failed    = sum(f for (_, f) in batch_results)
+
+        return det_succeeded + batch_succeeded, det_failed + batch_failed
+
+    # ── Per-batch execution ──────────────────────────────────────────────────
+
+    async def _evaluate_row_batch(
+        self,
+        *,
+        sem:                 asyncio.Semaphore,
+        llm:                 LLMClient,
+        review_id:           str,
+        criterion_id:        str,
+        question_id:         str,
+        question_text:       str,
+        scope:               str,
+        batch_builder:       Callable[..., str],
+        single_row_builder:  Callable[..., str],
+        batch:               List[Dict[str, Any]],
+        document_updated_at: Optional[Any],
+        evaluated_by_label:  str,
+        job_id:              Optional[str],
+        judgement_criteria:  List[str],
+        analysis_type:       str,
+        analysis_id:         str,
+    ) -> Tuple[int, int]:
+        """
+        Evaluate one batch of rows via a single LLM call.
+
+        Returns (succeeded, failed) counts for the batch.
+
+        Failure modes handled:
+            - LLM error / timeout / rate-limit → every row in the batch
+              retries individually via _evaluate_one_row (full fallback).
+              This preserves correctness if a batch call is unrecoverable
+              — the rows still get evaluated, just at Stage 1 cost.
+            - Structured output parsing failed (parsed_json is None) →
+              same fallback as LLM error.
+            - LLM returned FEWER verdicts than rows sent → matched rows
+              get persisted normally; UNMATCHED rows retry individually.
+              This handles output truncation and hallucinated row_ids.
+            - LLM returned EXTRA verdicts (unknown row_id) → extras are
+              discarded with a warning. Legitimate matched verdicts are
+              still persisted.
+            - Individual verdict parsing failed (missing verdict field,
+              invalid enum, etc.) → that row retries individually.
+        """
+        async with sem:
+            # Build a row_id → row lookup for post-response matching.
+            # For FMEA per_row, row_id == detection_control_id.
+            rows_by_id: Dict[str, Dict[str, Any]] = {}
+            for r in batch:
+                row_id = r.get("detection_control_id")
+                if row_id:
+                    rows_by_id[row_id] = r
+
+            # Defensive: if any row lacks a stable row_id, we can't match
+            # verdicts back. Fall back to single-row evaluation for the
+            # whole batch — the single-row path doesn't depend on row_id
+            # matching. This should never happen for FMEA per_row (every
+            # DC has a UUID) but the guard costs nothing.
+            if len(rows_by_id) != len(batch):
+                log.warning(
+                    "Batch for question %s has rows missing detection_control_id "
+                    "(%d ids for %d rows). Falling back to single-row evaluation.",
+                    question_id, len(rows_by_id), len(batch),
+                )
+                return await self._fallback_batch_to_single(
+                    llm=llm,
+                    review_id=review_id,
+                    criterion_id=criterion_id,
+                    question_id=question_id,
+                    question_text=question_text,
+                    scope=scope,
+                    single_row_builder=single_row_builder,
+                    rows=batch,
+                    document_updated_at=document_updated_at,
+                    evaluated_by_label=evaluated_by_label,
+                    job_id=job_id,
+                    judgement_criteria=judgement_criteria,
+                    analysis_type=analysis_type,
+                    analysis_id=analysis_id,
+                    reason="missing_row_ids",
+                )
+
+            # Attempt the batched LLM call.
+            try:
+                user_prompt = batch_builder(
+                    question_id=question_id,
+                    question_text=question_text,
+                    rows=batch,
+                    judgement_criteria=judgement_criteria,
+                )
+
+                response = await llm.complete(
+                    messages=[
+                        LLMMessage(role="system", content=SYSTEM_PROMPT),
+                        LLMMessage(role="user",   content=user_prompt),
+                    ],
+                    max_tokens=BATCH_MAX_TOKENS,
+                    temperature=0.0,
+                    response_schema=BATCH_VERDICT_SCHEMA,
+                )
+
+                if response.parsed_json is None:
+                    log.warning(
+                        "Batch for question %s: LLM returned no structured output. "
+                        "Falling back to single-row for all %d rows.",
+                        question_id, len(batch),
+                    )
+                    return await self._fallback_batch_to_single(
+                        llm=llm,
+                        review_id=review_id,
+                        criterion_id=criterion_id,
+                        question_id=question_id,
+                        question_text=question_text,
+                        scope=scope,
+                        single_row_builder=single_row_builder,
+                        rows=batch,
+                        document_updated_at=document_updated_at,
+                        evaluated_by_label=evaluated_by_label,
+                        job_id=job_id,
+                        judgement_criteria=judgement_criteria,
+                        analysis_type=analysis_type,
+                        analysis_id=analysis_id,
+                        reason="no_structured_output",
+                    )
+
+            except LLMError as e:
+                log.warning(
+                    "Batch for question %s: LLM error: %s. "
+                    "Falling back to single-row for all %d rows.",
+                    question_id, e, len(batch),
+                )
+                return await self._fallback_batch_to_single(
+                    llm=llm,
+                    review_id=review_id,
+                    criterion_id=criterion_id,
+                    question_id=question_id,
+                    question_text=question_text,
+                    scope=scope,
+                    single_row_builder=single_row_builder,
+                    rows=batch,
+                    document_updated_at=document_updated_at,
+                    evaluated_by_label=evaluated_by_label,
+                    job_id=job_id,
+                    judgement_criteria=judgement_criteria,
+                    analysis_type=analysis_type,
+                    analysis_id=analysis_id,
+                    reason="llm_error",
+                )
+            except Exception:
+                log.exception(
+                    "Batch for question %s: unexpected error. "
+                    "Falling back to single-row for all %d rows.",
+                    question_id, len(batch),
+                )
+                return await self._fallback_batch_to_single(
+                    llm=llm,
+                    review_id=review_id,
+                    criterion_id=criterion_id,
+                    question_id=question_id,
+                    question_text=question_text,
+                    scope=scope,
+                    single_row_builder=single_row_builder,
+                    rows=batch,
+                    document_updated_at=document_updated_at,
+                    evaluated_by_label=evaluated_by_label,
+                    job_id=job_id,
+                    judgement_criteria=judgement_criteria,
+                    analysis_type=analysis_type,
+                    analysis_id=analysis_id,
+                    reason="unexpected_error",
+                )
+
+            # ── Match verdicts to rows ──────────────────────────────────────
+            verdicts_array = response.parsed_json.get("verdicts", []) or []
+
+            # Persist each verdict against its matched row. Track which row
+            # ids got a verdict so we can identify unmatched rows.
+            matched_row_ids: set = set()
+            succeeded = 0
+            failed = 0
+
+            # Token accounting: the batch's total tokens_in/tokens_out are
+            # allocated across matched rows proportionally so per-row token
+            # aggregates stay meaningful. Rounding: floor divide + remainder
+            # to the last row so totals still sum to the batch total.
+            n_matched = 0  # counted below during first pass
+            for v in verdicts_array:
+                rid = v.get("row_id")
+                if rid and rid in rows_by_id and rid not in matched_row_ids:
+                    n_matched += 1
+
+            if n_matched > 0:
+                per_row_tokens_in  = response.tokens_in  // n_matched
+                per_row_tokens_out = response.tokens_out // n_matched
+                # Remainder tokens go on the last matched row so batch total
+                # is preserved. Assigned when we persist the last matched row.
+                remainder_in  = response.tokens_in  - per_row_tokens_in  * n_matched
+                remainder_out = response.tokens_out - per_row_tokens_out * n_matched
+                # latency_ms is per-batch; splitting it per-row would be
+                # misleading (each row's LLM latency isn't really 1/N of
+                # the batch). Attribute the full batch latency to every
+                # matched row instead — the cost report interprets latency
+                # as "time to first-usable-verdict", not "compute time".
+                per_row_latency_ms = response.latency_ms
+            else:
+                per_row_tokens_in = per_row_tokens_out = 0
+                remainder_in = remainder_out = 0
+                per_row_latency_ms = 0
+
+            # Persist matched verdicts. We track `remaining_to_persist` so we
+            # know when to attach the remainder to the last row.
+            remaining_to_persist = n_matched
+            for v in verdicts_array:
+                rid = v.get("row_id")
+                if not rid or rid not in rows_by_id:
+                    log.warning(
+                        "Batch for question %s: unknown row_id %r in verdict; "
+                        "discarding.",
+                        question_id, rid,
+                    )
+                    continue
+                if rid in matched_row_ids:
+                    log.warning(
+                        "Batch for question %s: duplicate row_id %r in verdicts; "
+                        "keeping first.",
+                        question_id, rid,
+                    )
+                    continue
+
+                row = rows_by_id[rid]
+                is_last = remaining_to_persist == 1
+
+                ok = await self._persist_verdict_from_batch(
+                    review_id=review_id,
+                    criterion_id=criterion_id,
+                    question_id=question_id,
+                    scope=scope,
+                    row=row,
+                    verdict_dict=v,
+                    document_updated_at=document_updated_at,
+                    evaluated_by_label=evaluated_by_label,
+                    analysis_type=analysis_type,
+                    analysis_id=analysis_id,
+                    tokens_in=per_row_tokens_in + (remainder_in if is_last else 0),
+                    tokens_out=per_row_tokens_out + (remainder_out if is_last else 0),
+                    latency_ms=per_row_latency_ms,
+                    job_id=job_id,
+                )
+                if ok:
+                    succeeded += 1
+                    matched_row_ids.add(rid)
+                    remaining_to_persist -= 1
+                else:
+                    failed += 1
+                    # Don't add to matched_row_ids — the row will retry
+                    # individually as unmatched below.
+
+            # ── Handle unmatched rows via single-row retry ──────────────────
+            unmatched = [
+                r for rid, r in rows_by_id.items()
+                if rid not in matched_row_ids
+            ]
+            if unmatched:
+                log.warning(
+                    "Batch for question %s: %d of %d rows unmatched after "
+                    "batch response; retrying individually.",
+                    question_id, len(unmatched), len(batch),
+                )
+                retry_succeeded, retry_failed = await self._fallback_batch_to_single(
+                    llm=llm,
+                    review_id=review_id,
+                    criterion_id=criterion_id,
+                    question_id=question_id,
+                    question_text=question_text,
+                    scope=scope,
+                    single_row_builder=single_row_builder,
+                    rows=unmatched,
+                    document_updated_at=document_updated_at,
+                    evaluated_by_label=evaluated_by_label,
+                    job_id=job_id,
+                    judgement_criteria=judgement_criteria,
+                    analysis_type=analysis_type,
+                    analysis_id=analysis_id,
+                    reason="unmatched_in_batch_response",
+                )
+                succeeded += retry_succeeded
+                failed    += retry_failed
+
+            return succeeded, failed
+
+    async def _fallback_batch_to_single(
+        self,
+        *,
+        llm:                 LLMClient,
+        review_id:           str,
+        criterion_id:        str,
+        question_id:         str,
+        question_text:       str,
+        scope:               str,
+        single_row_builder:  Callable[..., str],
+        rows:                List[Dict[str, Any]],
+        document_updated_at: Optional[Any],
+        evaluated_by_label:  str,
+        job_id:              Optional[str],
+        judgement_criteria:  List[str],
+        analysis_type:       str,
+        analysis_id:         str,
+        reason:              str,
+    ) -> Tuple[int, int]:
+        """
+        Retry a batch (or its unmatched subset) via the single-row path.
+
+        Fresh semaphore = the fallback runs at full row-level concurrency
+        without blocking on the batch semaphore (we're already inside a
+        semaphore hold in the caller). Cost of fallback: N single-row LLM
+        calls, same as Stage 1 for these rows.
+        """
+        log.info(
+            "Falling back to single-row evaluation for question %s (%d rows, reason=%s)",
+            question_id, len(rows), reason,
+        )
+        sem = asyncio.Semaphore(_max_concurrency())
+        tasks = [
+            self._evaluate_one_row(
+                sem=sem,
+                llm=llm,
+                review_id=review_id,
+                criterion_id=criterion_id,
+                question_id=question_id,
+                question_text=question_text,
+                scope=scope,
+                builder=single_row_builder,
+                row=row,
+                document_updated_at=document_updated_at,
+                evaluated_by_label=evaluated_by_label,
+                job_id=job_id,
+                judgement_criteria=judgement_criteria,
+                analysis_type=analysis_type,
+                analysis_id=analysis_id,
+            )
+            for row in rows
+        ]
+        results = await asyncio.gather(*tasks, return_exceptions=False)
+        succeeded = sum(1 for ok in results if ok)
+        failed    = len(results) - succeeded
+        return succeeded, failed
+
+    async def _persist_verdict_from_batch(
+        self,
+        *,
+        review_id:           str,
+        criterion_id:        str,
+        question_id:         str,
+        scope:               str,
+        row:                 Dict[str, Any],
+        verdict_dict:        Dict[str, Any],
+        document_updated_at: Optional[Any],
+        evaluated_by_label:  str,
+        analysis_type:       str,
+        analysis_id:         str,
+        tokens_in:           int,
+        tokens_out:          int,
+        latency_ms:          int,
+        job_id:              Optional[str],
+    ) -> bool:
+        """
+        Persist one verdict from a batch response.
+
+        Returns True on success, False on failure. Failures don't raise —
+        the caller retries the row individually via the single-row path.
+
+        Verdict validation: schema enforcement at the LLM boundary already
+        guarantees the shape, but we defensively check verdict + rationale
+        presence and log any surprises rather than crashing.
+        """
+        row_key_str = self._build_row_key(scope, row)
+
+        verdict   = verdict_dict.get("verdict")
+        rationale = verdict_dict.get("rationale", "")
+        refs_raw  = verdict_dict.get("references", []) or []
+
+        if not verdict:
+            log.warning(
+                "Batch verdict for row %s (question %s) missing verdict field",
+                row_key_str, question_id,
+            )
+            if job_id:
+                await self.job_service.increment_progress(job_id, failed=1)
+            return False
+
+        # Normalize references — frontend wants snake_case in storage,
+        # but the schema emits camelCase (entityType/entityId).
+        refs = [
+            {
+                "entity_type": r.get("entityType") or r.get("entity_type"),
+                "entity_id":   r.get("entityId")   or r.get("entity_id"),
+            }
+            for r in refs_raw
+            if r.get("entityType") or r.get("entity_type")
+        ]
+
+        # Whole_document rows carry content_hash. per_row rows don't —
+        # staleness uses snapshot-field comparison for per_row.
+        content_hash = row.get("content_hash") if scope == "whole_document" else None
+
+        try:
+            await self.result_service.upsert_result(
+                review_id=review_id,
+                criterion_id=criterion_id,
+                question_id=question_id,
+                row_key=row_key_str,
+                verdict=verdict,
+                rationale=rationale,
+                references=refs,
+                snapshot=row.get("snapshot", {}) or {},
+                document_updated_at=document_updated_at if scope == "whole_document" else None,
+                content_hash=content_hash,
+                evaluated_by=evaluated_by_label,
+                tokens_in=tokens_in,
+                tokens_out=tokens_out,
+                latency_ms=latency_ms,
+                analysis_type=analysis_type,
+                analysis_id=analysis_id,
+            )
+            return True
+        except Exception:
+            log.exception(
+                "Row %s for question %s: persist failed for batched verdict",
+                row_key_str, question_id,
+            )
+            if job_id:
+                await self.job_service.increment_progress(job_id, failed=1)
+            return False
+
+    # ── Per-row execution (unchanged from Stage 1) ───────────────────────────
 
     async def _evaluate_one_row(
         self,
@@ -492,6 +1190,10 @@ class EvaluatorService:
         docstring). The deterministic fast path runs first; if it
         declines AND builder is None, the row fails with a clear
         configuration-error log.
+
+        Preserved verbatim as both the pre-Stage-2 evaluation path AND
+        the fallback for partial batch failures in _evaluate_row_batch.
+        Do not restructure without updating both call sites.
         """
         async with sem:
             row_key_str = self._build_row_key(scope, row)

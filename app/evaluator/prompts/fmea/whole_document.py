@@ -3,13 +3,13 @@
 """
 Prompt builder for FMEA `whole_document` scope.
 
-ONE LLM call per FMEA verification question. Covers all 25 questions in
-the SLIKWORKS FMEA verification template:
-    F-1.1 .. F-1.7 — General requirements (ISO §8.4.1.x)
-    F-2.1 .. F-2.4 — Qualitative safety analyses (ISO §8.4.2.x)
-    F-3.1 .. F-3.5 — Quantitative safety analyses (ISO §8.4.3.x)
-    F-4.1 .. F-4.4 — Formal aspects — document quality (ISO §10.4.3)
-    F-5.1 .. F-5.5 — Formal aspects — document metadata (ISO §10.4.5)
+ONE LLM call per FMEA verification question. Covers all 26 questions in
+the SLIKWORKS FMEA verification template that use whole_document scope:
+    F-1.1, F-1.6, F-1.7           — General requirements
+    F-2.3                          — Qualitative analyses
+    F-3.6                          — Rating consistency (SLIKWORKS-specific)
+    F-4.1 .. F-4.4                 — Formal aspects — document quality
+    F-5.1 .. F-5.5                 — Formal aspects — document metadata
 
 Per-question guidance keys use the SLIKWORKS internal IDs (F-N.N).
 """
@@ -325,7 +325,7 @@ clause met exhaustively". Apply the JUDGEMENT CRITERIA for the type.
 """,
 
     # ─────────────────────────────────────────────────────────────────────────
-    # F-3: Quantitative safety analyses (ISO §8.4.3.x)
+    # F-3: Quantitative safety analyses (ISO §8.4.3.x + SLIKWORKS F-3.6)
     # ─────────────────────────────────────────────────────────────────────────
 
     "F-3.1": """\
@@ -422,6 +422,98 @@ Sample 5-10 rows:
 > 50% rows with empty or placeholder rationales → fail.
 Most rows well-justified, some thin → conditionally_pass with examples.
 Consistent quality → pass.
+""",
+
+    # ── F-3.6 — SLIKWORKS rating consistency (whole_document) ────────────────
+    #
+    # Structurally a whole-FMEA question: are the numeric ratings
+    # (severity / occurrence / detectability) applied consistently across
+    # rows sharing the same driver? Previously scoped per_row (one call per
+    # detection control, each seeing its own peers). That produced
+    # near-duplicate verdicts and ~44× the token cost with no quality gain.
+    #
+    # Under whole_document scope the LLM sees every row in one call. It
+    # groups rows by system_effect_id (for severity), by cause_id (for
+    # occurrence), and by safety_measure_ids set (for detectability), then
+    # flags every group where ratings differ without documented justification.
+    # Output is one verdict citing the specific rows that drove it.
+    "F-3.6": """\
+EVALUATION FOCUS for F-3.6 (SLIKWORKS rating consistency):
+Judge whether severity, occurrence, and detectability ratings are
+applied consistently across the whole FMEA.
+
+SLIKWORKS convention (this is HOW severity/occurrence/detectability are
+supposed to be derived, and is the basis of the consistency check):
+  - Severity is determined by the system_effect.
+    → Rows sharing the same system_effect_id should carry the same
+      severity.
+  - Occurrence is determined by the cause.
+    → Rows sharing the same cause_id should carry the same occurrence.
+  - Detectability is determined by the safety_measure_ids set.
+    → Rows sharing the same set of safety_measure_ids (equality is
+      order-insensitive) should carry the same detectability. Rows with
+      an empty set are peers of other rows with an empty set.
+
+HOW TO EVALUATE:
+
+STEP 1 — Group rows by each of the three drivers:
+  - Group A: rows sharing system_effect_id (compare severity within group)
+  - Group B: rows sharing cause_id           (compare occurrence within group)
+  - Group C: rows sharing safety_measure_ids set (compare detectability
+             within group)
+Groups of size 1 (no peers) contribute nothing — skip them silently.
+
+STEP 2 — For each multi-row group, check whether the relevant rating
+is identical across all rows in the group:
+  - All rows agree on the rating → group is consistent.
+  - Rows disagree, AND the differing rows' rationales explain why the
+    difference is legitimate (e.g. different operating context, different
+    diagnostic coverage explicitly noted) → group is legitimate-inconsistency.
+  - Rows disagree WITHOUT explanation in any of the rows' rationales →
+    group is unjustified-inconsistency.
+
+Relevant rationale fields per dimension:
+  - Severity        → severity_rationale (on the effect)
+  - Occurrence      → design_prevention_control on the cause
+                      (SLIKWORKS has no separate occurrence_rationale field;
+                      design_prevention_control serves this role)
+  - Detectability   → detectability_rationale (on the detection control)
+
+STEP 3 — Combine to a single verdict:
+  - ANY unjustified-inconsistency across any group → verdict "fail"
+  - No unjustified inconsistencies, but at least one legitimate-inconsistency
+    → verdict "conditionally_pass"
+  - All multi-row groups are consistent (or trivially all groups have
+    size 1) → verdict "pass"
+
+CITE THE ROWS THAT DROVE THE VERDICT:
+For each disagreeing group you found, add up to 3 detection_control_ids
+from that group to the references array. Overall reference count for the
+whole verdict: at most 8 detection_control entities so the reviewer can
+click through to the rows in question. Prefer citing the rows carrying
+the OUTLIER rating in each group (not the majority) — that's the row
+the reviewer needs to look at first.
+
+RATIONALE SHAPE:
+Write the rationale as a short list of specific inconsistencies, each
+naming the group and the disagreeing rows. Example wording:
+
+  "Two rating inconsistencies found:
+   (1) Rows 5 and 12 share system_effect 'Uncontrolled acceleration' but
+       carry severity 9 and 7 respectively. No rationale on either row
+       explains the difference.
+   (2) Rows 21, 22, 23, 24 share the safety measure set {Torque Monitor}
+       and all carry detectability 5 with rationale citing silent failure
+       modes; Row 10 shares the same set but carries detectability 8.
+       Row 10's rationale does not address the divergence."
+
+Do NOT enumerate every consistent group — those are the boring majority.
+Focus the rationale on the disagreements.
+
+IF NO MULTI-ROW GROUPS EXIST:
+Return verdict "pass" with rationale "No two rows share a system_effect,
+cause, or safety_measure_ids set in this FMEA, so no rating-consistency
+comparison applies."
 """,
 
     # ─────────────────────────────────────────────────────────────────────────
